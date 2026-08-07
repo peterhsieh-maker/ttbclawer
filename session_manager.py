@@ -72,6 +72,7 @@ class Session:
                 "downloaded": self.result.downloaded if self.result else 0,
                 "failed": list(self.result.failed) if self.result else [],
                 "has_zip": self.zip_path is not None and self.zip_path.exists(),
+                "captures": len(self.crawler.captures) if self.crawler else 0,
             }
 
     def should_stop(self) -> bool:

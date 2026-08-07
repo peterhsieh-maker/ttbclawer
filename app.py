@@ -190,6 +190,17 @@ def download():
     )
 
 
+@app.route("/debug")
+def debug():
+    """出錯現場：雲端沒有螢幕，只能靠這頁看那顆 headless 瀏覽器當時看到什麼。"""
+    sess = current_session()
+    if sess is None:
+        flash("連線已逾時，請重新開始")
+        return redirect(url_for("index"))
+    captures = sess.crawler.captures if sess.crawler else []
+    return render_template("debug.html", captures=captures)
+
+
 @app.route("/finish", methods=["POST"])
 def finish():
     """使用者按「結束並關閉」：立刻收掉瀏覽器，不用等逾時。"""

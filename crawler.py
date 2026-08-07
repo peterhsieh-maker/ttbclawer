@@ -9,6 +9,7 @@
    使用者從網頁把郵件驗證碼填進來。
 """
 
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,16 @@ from selenium.common.exceptions import (
 
 LIST_URL = "https://ism.tigerairtw.com/6757admin16888/flight-loading-list"
 MAX_PAGES = 50  # 安全上限：最多往後翻幾頁，避免日期太舊翻不完
+
+# 容器的 CPU 和到 ISM 的網路都比辦公室的電腦慢，等待時間全部可以用環境變數往上調，
+# 不必改程式重新部署。
+DETAIL_OPEN_TIMEOUT = int(os.environ.get("DETAIL_OPEN_TIMEOUT", "20"))
+PDF_BTN_TIMEOUT = int(os.environ.get("PDF_BTN_TIMEOUT", "45"))
+DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
+
+# 出錯時最多留幾張現場截圖給 /debug 看。截圖是 base64 存在記憶體裡，
+# 一張 1920x1080 大約 100-200KB，留太多會把容器記憶體吃掉。
+MAX_CAPTURES = int(os.environ.get("MAX_CAPTURES", "4"))
 
 # 詳情頁「下載裝載表 PDF 版」按鈕（同時涵蓋 button / a / Quasar 的 .q-btn div）
 PDF_BTN_XPATH = (
@@ -86,6 +97,52 @@ class LoadingListCrawler:
         self.download_dir = Path(download_dir)
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self.log = log
+        self.captures: list[dict] = []  # 出錯現場（截圖＋頁面資訊），給 /debug 看
+
+    def capture(self, label: str) -> None:
+        """把當下頁面的樣子存起來。
+
+        雲端沒有螢幕可以看，出問題時唯一能判斷「網頁到底長什麼樣」的辦法就是
+        這個。存截圖、網址、關鍵選擇器命中數、以及所有可見按鈕的文字 ——
+        最後一項通常最有用：想點的按鈕如果換了字，一看就知道。
+        """
+        if len(self.captures) >= MAX_CAPTURES:
+            return
+
+        info: dict = {"label": label}
+        try:
+            info["url"] = self.driver.current_url
+            info["title"] = self.driver.title
+            info["date_field"] = len(self.driver.find_elements(By.XPATH, DATE_FIELD_XPATH))
+            info["table_rows"] = len(
+                self.driver.find_elements(By.CSS_SELECTOR, "table.q-table tbody tr.q-tr")
+            )
+            info["dialogs"] = len(self.driver.find_elements(By.CSS_SELECTOR, ".q-dialog"))
+            info["loading_masks"] = len(
+                self.driver.find_elements(By.CSS_SELECTOR, ".q-inner-loading")
+            )
+            info["windows"] = len(self.driver.window_handles)
+            info["viewport"] = self.driver.execute_script(
+                "return window.innerWidth + 'x' + window.innerHeight"
+            )
+
+            texts = []
+            for b in self.driver.find_elements(
+                By.CSS_SELECTOR, "button, a.q-btn, div.q-btn"
+            ):
+                try:
+                    if b.is_displayed() and b.text.strip():
+                        texts.append(b.text.strip().replace("\n", " "))
+                except Exception:
+                    pass
+            info["buttons"] = texts[:40]
+
+            info["body_text"] = self.driver.find_element(By.TAG_NAME, "body").text[:2000]
+            info["screenshot"] = self.driver.get_screenshot_as_base64()
+        except Exception as e:
+            info["capture_error"] = f"{type(e).__name__}: {e}"
+
+        self.captures.append(info)
 
     # ---------- 登入 ----------
 
@@ -261,7 +318,11 @@ class LoadingListCrawler:
         try:
             if self.date_field_text().replace("-", "/") == want:
                 return True  # 已經是目標日期，不用再點
-        except Exception:
+        except Exception as e:
+            # 這裡失敗通常代表整個篩選區塊沒渲染出來 —— 值得留一份現場，
+            # 因為同一個欄位也是 on_list_page() 的判斷依據，會連帶影響後面。
+            self.log(f"　⚠ 讀不到「出庫日期」欄位（{type(e).__name__}），改用逐頁掃描")
+            self.capture("讀不到出庫日期欄位")
             return False
 
         y, m, d = (int(x) for x in target.split("-"))
@@ -378,7 +439,7 @@ class LoadingListCrawler:
             except (ElementClickInterceptedException, ElementNotInteractableException):
                 self.driver.execute_script("arguments[0].click();", el)
 
-    def _wait_for_download(self, before: set[Path], timeout: int = 90) -> list[Path]:
+    def _wait_for_download(self, before: set[Path], timeout: int = DOWNLOAD_TIMEOUT) -> list[Path]:
         """等下載完成（沒有 .crdownload 暫存檔）。"""
         for _ in range(timeout):
             time.sleep(1)
@@ -407,11 +468,24 @@ class LoadingListCrawler:
             "arguments[0].scrollIntoView({block:'center'});", target_row
         )
         self._close_detail_dialog()  # 確保沒有殘留遮罩擋住「檢視」
+        url_before = self.driver.current_url
         try:
             view_btn.click()
         except ElementClickInterceptedException:
             self.driver.execute_script("arguments[0].click();", view_btn)
-        time.sleep(1)
+
+        # 等詳情真的打開（modal／新分頁／換頁都算），而不是硬睡 1 秒。
+        # 容器比本機慢，固定睡 1 秒常常還沒開就往下走。
+        try:
+            WebDriverWait(self.driver, DETAIL_OPEN_TIMEOUT).until(
+                lambda d: bool(d.find_elements(By.CSS_SELECTOR, ".q-dialog"))
+                or len(d.window_handles) > len(handles_before)
+                or d.current_url != url_before
+            )
+        except TimeoutException:
+            self.log(f"　✗ {num}：點了「檢視」但詳情沒有打開")
+            self.capture(f"{num} 檢視沒反應")
+            return False
 
         # 有些站會跳新分頁
         new_tab = len(self.driver.window_handles) > len(handles_before)
@@ -423,10 +497,13 @@ class LoadingListCrawler:
 
         ok = False
         try:
-            pdf_btn = WebDriverWait(self.driver, 20).until(
+            # 先等內容載完，再找按鈕。原本的順序是反的（先等按鈕、找到才等
+            # loading），在本機因為夠快看不出差別，但在容器上按鈕還沒渲染就
+            # 開始倒數，等於白等一輪逾時。
+            self._wait_loading_done(timeout=DETAIL_OPEN_TIMEOUT)
+            pdf_btn = WebDriverWait(self.driver, PDF_BTN_TIMEOUT).until(
                 EC.element_to_be_clickable((By.XPATH, PDF_BTN_XPATH))
             )
-            self._wait_loading_done()  # 等對話框內容載完再點
             files_before = set(self.download_dir.iterdir())
             self._click_robust(pdf_btn)
             new_files = self._wait_for_download(files_before)
@@ -434,9 +511,11 @@ class LoadingListCrawler:
                 self.log(f"　✓ {num}")
                 ok = True
             else:
-                self.log(f"　✗ {num}：點了下載但等 90 秒沒檔案")
+                self.log(f"　✗ {num}：點了下載但等 {DOWNLOAD_TIMEOUT} 秒沒檔案")
+                self.capture(f"{num} 下載沒產生檔案")
         except TimeoutException:
             self.log(f"　✗ {num}：詳情頁找不到「下載裝載表 PDF」按鈕")
+            self.capture(f"{num} 找不到PDF按鈕")
 
         # 收尾：詳情若是新分頁就關分頁；若是 Modal 對話框就關對話框（本站是這種）
         if new_tab:
@@ -500,6 +579,7 @@ class LoadingListCrawler:
             # processed 會略過已下載的，不會重抓。
             if not self.on_list_page():
                 self.log("　（偵測到離開清單頁，重新載入並套用篩選後續跑）")
+                self.capture(f"{target} 之後離開清單頁")
                 self.ensure_list_page()
                 self.apply_date_filter(target_date)
 
