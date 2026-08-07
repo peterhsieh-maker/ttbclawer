@@ -24,9 +24,16 @@ from crawler import LoadingListCrawler, RunResult
 
 
 class State(str, Enum):
+    """任何會讓使用者等超過幾秒的動作都有自己的狀態。
+
+    原因是這些動作都在背景執行緒跑，HTTP request 立刻返回 —— 否則請求會開著
+    好幾十秒，撞上反向代理的逾時被切線，使用者看到的就是永遠轉不完的圈。
+    """
+
     NEED_LOGIN = "need_login"    # 剛建立，等帳密
+    LOGGING_IN = "logging_in"    # 背景正在開瀏覽器、送出帳密
     NEED_MFA = "need_mfa"        # 帳密已送出，等郵件驗證碼
-    READY = "ready"              # 已登入，等挑日期
+    VERIFYING = "verifying"      # 背景正在送出驗證碼
     RUNNING = "running"          # 下載中
     DONE = "done"                # 跑完，zip 可下載
     ERROR = "error"              # 出錯，訊息在 error 欄位
@@ -49,6 +56,9 @@ class Session:
     result: Optional[RunResult] = None
     zip_path: Optional[Path] = None
     error: str = ""
+    # 背景執行緒要傳話給使用者時用（例如「驗證碼不對」）。不能用 flash，
+    # 那需要 request context，背景執行緒沒有。
+    notice: str = ""
 
     _stop: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)

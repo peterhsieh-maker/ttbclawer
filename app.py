@@ -16,8 +16,11 @@ import os
 import re
 import shutil
 import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
+
+from selenium.webdriver.common.by import By
 
 from flask import (
     Flask,
@@ -33,7 +36,7 @@ from flask import (
 )
 
 import browser
-from crawler import LoginError, MfaRejected
+from crawler import LIST_URL, LoginError, MfaRejected
 from session_manager import SessionManager, State
 
 app = Flask(__name__)
@@ -103,27 +106,44 @@ def login():
 
     session["sid"] = sess.sid
     sess.target_date = target_date
+    sess.state = State.LOGGING_IN
 
+    # 登入要開瀏覽器、連 ISM、送出帳密，二三十秒跑不完。這段一定要在背景做：
+    # 讓 HTTP request 開著等，會撞上反向代理的逾時被切線，使用者看到的就是
+    # 永遠轉不完的圈 —— 後端其實還在跑，只是答案回不去了。
+    threading.Thread(
+        target=_do_login, args=(sess, username, password), daemon=True
+    ).start()
+    return redirect(url_for("wait"))
+
+
+def _do_login(sess, username: str, password: str) -> None:
+    """背景執行：連上 ISM 並送出帳號密碼。
+
+    帳密只以參數形式存在於這個執行緒的 frame，不會寫到 session 物件上。
+    """
     try:
+        sess.log("正在開啟瀏覽器並連線到 ISM ...")
         sess.crawler.open_list_page()
+        sess.log("已連上 ISM，正在送出帳號密碼 ...")
         needs_mfa = sess.crawler.submit_credentials(username, password)
     except LoginError as e:
         sess.state = State.ERROR
         sess.error = str(e)
-        return redirect(url_for("progress"))
+        return
     except Exception as e:
         sess.state = State.ERROR
-        sess.error = f"登入時發生非預期錯誤：{type(e).__name__}"
-        return redirect(url_for("progress"))
+        sess.error = f"登入時發生非預期錯誤：{type(e).__name__}: {e}"
+        return
     finally:
-        del password  # 不留在這個 frame 上，避免出現在 traceback 裡
+        del password  # 不留在 frame 上，避免出現在 traceback 裡
 
     if needs_mfa:
+        sess.log("帳號密碼已送出，請查收信箱的驗證碼")
         sess.state = State.NEED_MFA
-        return redirect(url_for("mfa"))
-
-    start_job(sess)
-    return redirect(url_for("progress"))
+    else:
+        sess.log("不需要驗證碼，直接開始下載")
+        start_job(sess)
 
 
 @app.route("/mfa", methods=["GET", "POST"])
@@ -133,9 +153,12 @@ def mfa():
         flash("連線已逾時，請重新開始")
         return redirect(url_for("index"))
     if sess.state is not State.NEED_MFA:
-        return redirect(url_for("progress"))
+        return redirect(url_for("wait"))
 
     if request.method == "GET":
+        notice, sess.notice = sess.notice, ""  # 顯示一次就清掉
+        if notice:
+            flash(notice)
         return render_template("mfa.html", target_date=sess.target_date)
 
     code = (request.form.get("code") or "").strip()
@@ -143,18 +166,46 @@ def mfa():
         flash("請填寫驗證碼")
         return render_template("mfa.html", target_date=sess.target_date)
 
+    # 送出驗證碼同樣要等 ISM 反應，一樣丟背景，理由跟 /login 相同
+    sess.state = State.VERIFYING
+    threading.Thread(target=_do_mfa, args=(sess, code), daemon=True).start()
+    return redirect(url_for("wait"))
+
+
+def _do_mfa(sess, code: str) -> None:
+    """背景執行：送出郵件驗證碼，通過就直接開始下載。"""
     try:
+        sess.log("正在送出驗證碼 ...")
         sess.crawler.submit_mfa_code(code)
     except MfaRejected:
-        flash("驗證碼不正確或已過期，請再試一次")
-        return render_template("mfa.html", target_date=sess.target_date)
+        sess.notice = "驗證碼不正確或已過期，請再試一次"
+        sess.state = State.NEED_MFA  # 退回驗證碼頁，同一個 session 可以重試
+        return
     except LoginError as e:
         sess.state = State.ERROR
         sess.error = str(e)
-        return redirect(url_for("progress"))
+        return
+    except Exception as e:
+        sess.state = State.ERROR
+        sess.error = f"驗證時發生非預期錯誤：{type(e).__name__}: {e}"
+        return
 
+    sess.log("驗證通過")
     start_job(sess)
-    return redirect(url_for("progress"))
+
+
+@app.route("/wait")
+def wait():
+    """等待頁：背景在跑登入或驗證，這頁輪詢狀態並在完成時自動轉走。"""
+    sess = current_session()
+    if sess is None:
+        flash("連線已逾時，請重新開始")
+        return redirect(url_for("index"))
+    if sess.state is State.NEED_MFA:
+        return redirect(url_for("mfa"))
+    if sess.state in (State.RUNNING, State.DONE, State.ERROR):
+        return redirect(url_for("progress"))
+    return render_template("wait.html", state=sess.state.value)
 
 
 @app.route("/progress")
@@ -163,6 +214,11 @@ def progress():
     if sess is None:
         flash("連線已逾時，請重新開始")
         return redirect(url_for("index"))
+    # 還在登入／驗證階段就進來的話（例如按了上一頁），送回對應的頁面
+    if sess.state in (State.LOGGING_IN, State.VERIFYING):
+        return redirect(url_for("wait"))
+    if sess.state is State.NEED_MFA:
+        return redirect(url_for("mfa"))
     return render_template("progress.html", target_date=sess.target_date)
 
 
@@ -211,6 +267,82 @@ def finish():
 @app.route("/healthz")
 def healthz():
     return jsonify({"ok": True, "active_sessions": manager.count()})
+
+
+_selftest_lock = threading.Lock()
+
+
+@app.route("/selftest")
+def selftest():
+    """在容器裡實地跑一次登入前的每一步，回報各花多久、卡在哪。
+
+    /login 沒有回應時，使用者只看得到一直轉圈，但成因可能是 Chrome 根本起不來、
+    也可能是容器連不到 ISM，處理方式完全不同。這頁把兩者分開。
+
+    只走到登入頁為止，不送出任何帳號密碼。
+    """
+    if not _selftest_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "已有一個自我檢測在跑，請稍候"}), 429
+
+    steps: list[dict] = []
+    driver = None
+    profile = None
+
+    def step(name, fn):
+        t0 = time.monotonic()
+        try:
+            value = fn()
+            steps.append(
+                {"step": name, "ok": True, "seconds": round(time.monotonic() - t0, 1),
+                 "value": value}
+            )
+            return value
+        except Exception as e:
+            steps.append(
+                {"step": name, "ok": False, "seconds": round(time.monotonic() - t0, 1),
+                 "error": f"{type(e).__name__}: {e}"[:400]}
+            )
+            raise
+
+    started = time.monotonic()
+    try:
+        profile = step("建立暫存 profile", lambda: str(browser.create_profile_dir()))
+        profile = Path(profile)
+        dl = profile.parent / "selftest_dl"
+
+        driver = step("啟動 headless Chrome", lambda: browser.create_driver(profile, dl))
+        step("Chrome 版本", lambda: driver.capabilities.get("browserVersion"))
+        step("瀏覽器語言", lambda: driver.execute_script("return navigator.languages"))
+        step("連線到 ISM 登入頁", lambda: driver.get(LIST_URL) or "已載入")
+        step("最終網址", lambda: driver.current_url)
+        step("頁面標題", lambda: driver.title)
+        step(
+            "找得到密碼欄位嗎",
+            lambda: len(driver.find_elements(By.CSS_SELECTOR, "input[type='password']")),
+        )
+        step(
+            "頁面文字（判斷中英文）",
+            lambda: driver.find_element(By.TAG_NAME, "body").text[:160],
+        )
+        ok = True
+    except Exception:
+        ok = False
+    finally:
+        if driver is not None:
+            browser.quit_driver(driver, profile)
+        elif profile is not None:
+            shutil.rmtree(profile, ignore_errors=True)
+        _selftest_lock.release()
+
+    return jsonify(
+        {
+            "ok": ok,
+            "total_seconds": round(time.monotonic() - started, 1),
+            "max_sessions": manager.max_sessions,
+            "active_sessions": manager.count(),
+            "steps": steps,
+        }
+    )
 
 
 # ---------- 背景任務 ----------

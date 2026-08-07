@@ -55,11 +55,9 @@
     } catch (e) { /* 同上 */ }
   });
 
-  bindWaitOverlay(
-    'login-form', 'submit-btn',
-    '正在登入 ISM ...',
-    '系統正在開啟瀏覽器並送出你的帳號密碼，大約需要 20–40 秒。<br>請不要關閉或重新整理這個頁面。'
-  );
+  // 送出後會馬上跳到等待頁（真正的進度顯示在那裡），這個遮罩只是蓋住
+  // 中間那一瞬間，順便防止使用者連按送出鈕
+  bindWaitOverlay('login-form', 'submit-btn', '正在送出 ...', '馬上就好。');
 })();
 </script>
 {% endblock %}

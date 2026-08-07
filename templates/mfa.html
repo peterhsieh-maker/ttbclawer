@@ -18,10 +18,7 @@
 </div>
 
 <script>
-bindWaitOverlay(
-  'mfa-form', 'mfa-btn',
-  '正在驗證 ...',
-  '驗證通過後會直接開始下載，大約需要 10–30 秒。<br>請不要關閉或重新整理這個頁面。'
-);
+// 送出後會馬上跳到等待頁，這個遮罩只蓋住中間那一瞬間
+bindWaitOverlay('mfa-form', 'mfa-btn', '正在送出 ...', '馬上就好。');
 </script>
 {% endblock %}

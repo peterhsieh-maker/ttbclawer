@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1 id="title">{% if state == 'verifying' %}正在驗證 ...{% else %}正在登入 ISM ...{% endif %}</h1>
+  <p class="sub" id="note">
+    {% if state == 'verifying' %}
+      驗證通過後會直接開始下載。
+    {% else %}
+      系統正在開啟瀏覽器並送出你的帳號密碼。
+    {% endif %}
+    這一步大約需要 20–40 秒，請不要關閉或重新整理這個頁面。
+  </p>
+
+  <div class="spinner"></div>
+
+  <pre id="log" class="log">連線中 ...</pre>
+
+  <p class="elapsed" id="elapsed"></p>
+</div>
+
+<style>
+  .card .spinner { margin: 26px auto; }
+  .log {
+    margin: 0;
+    max-height: 200px; overflow-y: auto; padding: 14px;
+    background: #0f1b26; color: #d6e2ee; border-radius: 6px;
+    font: 13px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .elapsed { margin: 12px 0 0; text-align: center; color: var(--muted); font-size: 13px; }
+</style>
+
+<script>
+(function () {
+  const logEl = document.getElementById('log');
+  const titleEl = document.getElementById('title');
+  const noteEl = document.getElementById('note');
+  const elapsedEl = document.getElementById('elapsed');
+  const started = Date.now();
+
+  setInterval(function () {
+    const s = Math.round((Date.now() - started) / 1000);
+    elapsedEl.textContent = `已等待 ${s} 秒`;
+  }, 1000);
+
+  async function poll() {
+    try {
+      const res = await fetch('{{ url_for("api_status") }}', { cache: 'no-store' });
+      if (res.status === 410) {
+        titleEl.textContent = '連線已逾時';
+        noteEl.textContent = '請回首頁重新開始。';
+        location.href = '{{ url_for("index") }}';
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+
+      if (data.logs && data.logs.length) {
+        const text = data.logs.join('\n');
+        if (logEl.textContent !== text) {
+          logEl.textContent = text;
+          logEl.scrollTop = logEl.scrollHeight;
+        }
+      }
+
+      // 背景做完了就把人帶到下一頁
+      if (data.state === 'need_mfa') {
+        location.href = '{{ url_for("mfa") }}';
+      } else if (data.state === 'running' || data.state === 'done' || data.state === 'error') {
+        location.href = '{{ url_for("progress") }}';
+      } else if (data.state === 'verifying') {
+        titleEl.textContent = '正在驗證 ...';
+      }
+    } catch (e) {
+      // 暫時連不上不必吵使用者，下一輪會補上
+    }
+  }
+
+  poll();
+  setInterval(poll, 1500);
+})();
+</script>
+{% endblock %}
