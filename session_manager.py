@@ -62,15 +62,20 @@ class Session:
 
     def snapshot(self) -> dict:
         """給前端輪詢用的狀態快照。刻意不含 driver、帳密之類的東西。"""
+        # 跑的過程中要讀 crawler 身上那個一直在變的 result，才有即時進度；
+        # self.result 要等 run() 回來才會填，只能當跑完後的備援。
+        res = (self.crawler.result if self.crawler else None) or self.result
         with self._lock:
             return {
                 "state": self.state.value,
                 "logs": list(self.logs),
                 "error": self.error,
                 "target_date": self.target_date,
-                "found": self.result.found if self.result else 0,
-                "downloaded": self.result.downloaded if self.result else 0,
-                "failed": list(self.result.failed) if self.result else [],
+                "total": res.total if res else 0,
+                "done": res.done if res else 0,
+                "found": res.found if res else 0,
+                "downloaded": res.downloaded if res else 0,
+                "failed": list(res.failed) if res else [],
                 "has_zip": self.zip_path is not None and self.zip_path.exists(),
                 "captures": len(self.crawler.captures) if self.crawler else 0,
             }

@@ -6,6 +6,14 @@
 
   <div id="summary" class="summary" hidden></div>
 
+  <div id="progress-box" class="progress-box">
+    <div class="progress-head">
+      <span id="progress-label">準備中 ...</span>
+      <span id="progress-pct"></span>
+    </div>
+    <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
+  </div>
+
   <pre id="log" class="log">連線中 ...</pre>
 
   <form id="download-form" action="{{ url_for('download') }}" method="get" hidden>
@@ -22,6 +30,24 @@
 </div>
 
 <style>
+  .progress-box { margin-bottom: 18px; }
+  .progress-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    margin-bottom: 7px; font-size: 14px;
+  }
+  #progress-label { font-weight: 600; }
+  #progress-pct { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .bar {
+    height: 9px; border-radius: 5px; background: #e3e8ee; overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%; width: 0; border-radius: 5px; background: var(--brand);
+    transition: width .4s ease;
+  }
+  .bar-fill.done { background: #067647; }
+  .bar-fill.bad { background: var(--danger); }
+  /* 總筆數問不到時就不畫進度條，只留文字，免得畫一條永遠不動的假進度 */
+  .progress-box.no-bar .bar { display: none; }
   .log {
     margin: 0;
     max-height: 340px;
@@ -54,6 +80,10 @@
   const downloadForm = document.getElementById('download-form');
   const debugForm = document.getElementById('debug-form');
   const finishBtn = document.getElementById('finish-btn');
+  const boxEl = document.getElementById('progress-box');
+  const labelEl = document.getElementById('progress-label');
+  const pctEl = document.getElementById('progress-pct');
+  const fillEl = document.getElementById('bar-fill');
   const targetDate = {{ target_date | tojson }};
   let timer = null;
 
@@ -61,9 +91,36 @@
     if (timer) { clearInterval(timer); timer = null; }
   }
 
+  function renderProgress(data) {
+    const done = data.done || 0;
+    const total = data.total || 0;
+
+    if (total > 0) {
+      boxEl.classList.remove('no-bar');
+      const pct = Math.min(100, Math.round(done / total * 100));
+      labelEl.textContent = `${done}/${total} 筆`;
+      pctEl.textContent = pct + '%';
+      fillEl.style.width = pct + '%';
+    } else {
+      // 日期篩選沒生效時問不到總數。硬掰一個分母只會讓進度條說謊，
+      // 所以改成只報已處理筆數。
+      boxEl.classList.add('no-bar');
+      labelEl.textContent = done > 0 ? `已處理 ${done} 筆` : '掃描中 ...';
+      pctEl.textContent = '總筆數未知';
+    }
+
+    if (data.state === 'done') {
+      fillEl.style.width = '100%';
+      fillEl.classList.add(data.failed.length ? 'bad' : 'done');
+      if (total === 0) labelEl.textContent = `完成，共 ${done} 筆`;
+    } else if (data.state === 'error') {
+      fillEl.classList.add('bad');
+    }
+  }
+
   function render(data) {
-    // 只要抓到過出錯現場就把入口露出來，不必等跑完 —— 出問題時馬上看得到
     if (data.captures > 0) debugForm.hidden = false;
+    renderProgress(data);
 
     if (data.logs && data.logs.length) {
       // 只有內容變了才重寫，否則使用者往上捲的位置會一直被拉回去
@@ -108,6 +165,7 @@
         stopPolling();
         headingEl.textContent = '連線已逾時';
         subtitleEl.textContent = '閒置太久，瀏覽器已經被回收。請回首頁重新開始。';
+        boxEl.hidden = true;
         return;
       }
       if (!res.ok) return;

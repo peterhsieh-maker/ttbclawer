@@ -10,6 +10,7 @@
 """
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -132,12 +133,21 @@ class MfaRejected(RuntimeError):
 
 @dataclass
 class RunResult:
-    """一次下載任務的結果。"""
+    """一次下載任務的進度與結果。
+
+    這個物件在 run() 一開始就建立，過程中持續更新 —— 進度頁是靠讀它來顯示
+    XX/YY 的，等跑完才填就沒有進度可言了。
+    """
 
     target_date: str
-    found: int = 0
+    total: int = 0        # 該日期總共幾筆（0 = 問不到，前端就不顯示進度條）
+    found: int = 0        # 已經處理過幾筆
     downloaded: int = 0
     failed: list[str] = field(default_factory=list)
+
+    @property
+    def done(self) -> int:
+        return self.downloaded + len(self.failed)
 
 
 def norm(d: str) -> str:
@@ -157,6 +167,7 @@ class LoadingListCrawler:
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self.log = log
         self.captures: list[dict] = []  # 出錯現場（截圖＋頁面資訊），給 /debug 看
+        self.result: RunResult | None = None  # 進度頁即時讀這個，跑的過程中一直在變
 
     def capture(self, label: str) -> None:
         """把當下頁面的樣子存起來。
@@ -381,6 +392,30 @@ class LoadingListCrawler:
             time.sleep(1.2)
             return True
         return False
+
+    def read_total_count(self) -> int:
+        """讀分頁列上的總筆數，例如「1-10 之 53」的 53。問不到回 0。
+
+        這是進度條 XX/YY 裡 YY 的來源。只有在日期篩選成功時才有意義 ——
+        篩選成功的話這個數字就是「該日期共幾筆」；篩選沒生效時它是全部資料
+        的總數（五萬多筆），拿來當分母會很荒謬，所以呼叫端要自己判斷。
+
+        Quasar 的分頁文字會隨語言變（of／之／/），所以用「數字-數字 分隔 數字」
+        的形狀去抓，不綁特定字串。
+        """
+        try:
+            bottom = self.driver.find_element(By.CSS_SELECTOR, "div.q-table__bottom")
+            text = bottom.text
+        except Exception:
+            return 0
+
+        m = re.search(r"(\d[\d,]*)\s*[-–—~]\s*(\d[\d,]*)\s*\D{1,6}?(\d[\d,]*)", text)
+        if not m:
+            return 0
+        try:
+            return int(m.group(3).replace(",", ""))
+        except ValueError:
+            return 0
 
     def on_list_page(self) -> bool:
         """目前是否還停在清單頁（用『出庫日期』篩選欄位是否存在來判斷）。"""
@@ -629,10 +664,18 @@ class LoadingListCrawler:
         should_stop 讓呼叫端可以中途喊停（使用者離開、session 逾時）。
         """
         result = RunResult(target_date=target_date)
+        self.result = result  # 進度頁即時讀這個物件
         self.log(f"目標出庫日期：{target_date}")
 
         if self.apply_date_filter(target_date):
-            self.log(f"　已用出庫日期篩選成 {target_date}，開始逐頁下載")
+            # 篩選成功時，分頁列上的總數就是「這一天共幾筆」，可以當進度分母。
+            # 篩選沒生效的話那個數字是全部五萬多筆，當分母毫無意義，所以留 0，
+            # 前端會改成只顯示「已處理 N 筆」而不畫進度條。
+            result.total = self.read_total_count()
+            if result.total:
+                self.log(f"　已篩選成 {target_date}，共 {result.total} 筆，開始下載")
+            else:
+                self.log(f"　已篩選成 {target_date}，但讀不到總筆數，開始下載")
         else:
             self.log("　（日期篩選未生效，改用逐頁掃描＋日期比對，結果仍正確）")
 
@@ -663,11 +706,13 @@ class LoadingListCrawler:
 
             pages_without_progress = 0
             processed.add(target)  # 先標記，不論成敗都不會卡在同一筆
+            result.found = len(processed)
             if (self.download_dir / f"{target}.pdf").exists():
                 self.log(f"略過 {target}（已下載過）")
                 result.downloaded += 1
             else:
-                self.log(f"處理 {target} ...")
+                pos = f"{result.done + 1}/{result.total}" if result.total else f"第 {result.done + 1} 筆"
+                self.log(f"[{pos}] 處理 {target} ...")
                 if self.download_row(target):
                     result.downloaded += 1
                 else:

@@ -78,6 +78,25 @@
     font-size: 13px;
   }
   .note ul { margin: 8px 0 0; padding-left: 18px; }
+
+  /* 等待遮罩：送出帳密與驗證碼那兩段都要等 Selenium 幾十秒，
+     沒有回饋的話使用者會以為當掉，然後重按送出。 */
+  .overlay {
+    position: fixed; inset: 0; z-index: 50;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(244, 246, 248, .93);
+    backdrop-filter: blur(2px);
+  }
+  .overlay .box { text-align: center; padding: 24px; max-width: 380px; }
+  .overlay .big { margin: 18px 0 8px; font-size: 16px; font-weight: 600; }
+  .overlay .small { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.7; }
+  .spinner {
+    width: 40px; height: 40px; margin: 0 auto;
+    border: 3px solid var(--line); border-top-color: var(--brand);
+    border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
 </style>
 </head>
 <body>
@@ -87,5 +106,29 @@
   {% endwith %}
   {% block body %}{% endblock %}
 </div>
+
+<div class="overlay" id="app-overlay" hidden>
+  <div class="box">
+    <div class="spinner"></div>
+    <p class="big" id="app-overlay-title"></p>
+    <p class="small" id="app-overlay-note"></p>
+  </div>
+</div>
+
+<script>
+// 表單送出後鎖住畫面並顯示轉圈：這幾個動作後端要跑 Selenium，會等很久。
+function bindWaitOverlay(formId, btnId, title, note) {
+  const form = document.getElementById(formId);
+  if (!form) return;
+  form.addEventListener('submit', function () {
+    document.getElementById('app-overlay-title').textContent = title;
+    document.getElementById('app-overlay-note').innerHTML = note;
+    document.getElementById('app-overlay').hidden = false;
+    const btn = document.getElementById(btnId);
+    if (btn) { btn.disabled = true; btn.textContent = '處理中 ...'; }
+  });
+}
+</script>
+{% block scripts %}{% endblock %}
 </body>
 </html>

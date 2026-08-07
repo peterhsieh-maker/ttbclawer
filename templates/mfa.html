@@ -4,16 +4,24 @@
   <h1>輸入郵件驗證碼</h1>
   <p class="sub">帳號密碼已送出，ISM 應該已經寄驗證碼到你的信箱。收到後填在下面。</p>
 
-  <form method="post" action="{{ url_for('mfa') }}" autocomplete="off">
+  <form method="post" action="{{ url_for('mfa') }}" id="mfa-form" autocomplete="off">
     <label for="code">驗證碼</label>
     <input type="text" id="code" name="code" required autofocus
            inputmode="numeric" autocomplete="one-time-code">
 
-    <button type="submit">驗證並開始下載 {{ target_date }}</button>
+    <button type="submit" id="mfa-btn">驗證並開始下載 {{ target_date }}</button>
   </form>
 
   <div class="note">
     填錯可以直接再試一次，不用重新登入。若信一直沒來，回首頁重新開始。
   </div>
 </div>
+
+<script>
+bindWaitOverlay(
+  'mfa-form', 'mfa-btn',
+  '正在驗證 ...',
+  '驗證通過後會直接開始下載，大約需要 10–30 秒。<br>請不要關閉或重新整理這個頁面。'
+);
+</script>
 {% endblock %}
