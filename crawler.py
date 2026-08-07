@@ -12,6 +12,7 @@
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -39,16 +40,52 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
 # 一張 1920x1080 大約 100-200KB，留太多會把容器記憶體吃掉。
 MAX_CAPTURES = int(os.environ.get("MAX_CAPTURES", "4"))
 
-# 詳情頁「下載裝載表 PDF 版」按鈕（同時涵蓋 button / a / Quasar 的 .q-btn div）
+# ---- 選擇器 ----
+#
+# 這個站有中英文兩套介面，而且是照瀏覽器語言決定的。本機因為 chrome_profile
+# 記住了偏好所以一直是中文；容器每次都是全新 profile，預設會變成英文，欄位
+# 標題就從「出庫日期」變成「Outbound Date」，全部對不上。
+#
+# 主要對策是 ensure_chinese_ui() 把介面切回中文，下面的雙語選擇器是備援 ——
+# 萬一切不過去，英文介面下也還能動。
+
+_CLICKABLE = "self::button or self::a or contains(@class,'q-btn')"
+
+# 詳情頁的「下載裝載表 PDF 版」按鈕。英文介面的實際字串還不確定，所以除了
+# 中文精準比對之外，補一個「按鈕文字裡有 PDF」的寬鬆條件當保險。
 PDF_BTN_XPATH = (
-    "//*[(self::button or self::a or contains(@class,'q-btn'))"
-    " and contains(normalize-space(.), '下載裝載表 PDF')]"
+    f"//*[({_CLICKABLE})"
+    " and (contains(normalize-space(.), '下載裝載表 PDF')"
+    "      or contains(normalize-space(.), 'PDF'))]"
 )
 
-# 清單上方「出庫日期」篩選欄位（用底下的 label 文字精準定位那個 q-field）
+# 清單上方的「出庫日期」篩選欄位（用底下的 label 文字精準定位那個 q-field）
 DATE_FIELD_XPATH = (
     "//label[contains(@class,'q-field')]"
+    "[.//div[contains(@class,'q-field__label')"
+    " and (normalize-space(text())='出庫日期'"
+    " or normalize-space(text())='Outbound Date')]]"
+)
+
+# 只認中文的版本 —— 專門用來判斷「介面現在是不是中文」
+DATE_FIELD_ZH_XPATH = (
+    "//label[contains(@class,'q-field')]"
     "[.//div[contains(@class,'q-field__label') and normalize-space(text())='出庫日期']]"
+)
+
+# 語言切換鈕：英文介面下顯示 EN
+LANG_BTN_XPATH = (
+    f"//*[({_CLICKABLE})]"
+    "[normalize-space(.)='EN' or normalize-space(.)='ZH'"
+    " or normalize-space(.)='中文' or normalize-space(.)='繁中']"
+)
+
+# 語言選單裡的中文選項
+LANG_ZH_OPTION_XPATH = (
+    "//*[contains(@class,'q-item') or self::li]"
+    "[normalize-space(.)='中文' or normalize-space(.)='繁體中文'"
+    " or normalize-space(.)='ZH' or normalize-space(.)='TW'"
+    " or normalize-space(.)='Chinese']"
 )
 
 # 詳情對話框右上角的「關閉(X)」按鈕（icon 是 ti-close）
@@ -56,11 +93,33 @@ DIALOG_CLOSE_XPATH = (
     "//*[contains(@class,'q-dialog')]//button[.//i[contains(@class,'ti-close')]]"
 )
 
-# Quasar 日曆導覽列的中文月份 → 數字
-CN_MONTHS = {
+# Quasar 日曆導覽列的月份 → 數字。中英文都收，因為介面語言可能是英文。
+MONTHS = {
     "一月": 1, "二月": 2, "三月": 3, "四月": 4, "五月": 5, "六月": 6,
     "七月": 7, "八月": 8, "九月": 9, "十月": 10, "十一月": 11, "十二月": 12,
+    "January": 1, "February": 2, "March": 3, "April": 4, "May": 5, "June": 6,
+    "July": 7, "August": 8, "September": 9, "October": 10,
+    "November": 11, "December": 12,
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
 }
+
+# 「出庫日期」欄位顯示的格式跟介面語言有關：中文是 YYYY/MM/DD，英文是
+# MM/DD/YYYY。直接比字串會在英文介面下永遠不相等，所以一律解析成 date 再比。
+_DATE_FORMATS = ("%Y/%m/%d", "%m/%d/%Y", "%Y-%m-%d", "%d/%m/%Y")
+
+
+def parse_display_date(text: str):
+    """把欄位上顯示的日期文字解析成 date；認不得（含未選日期時的佔位符）回 None。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 class LoginError(RuntimeError):
@@ -238,6 +297,45 @@ class LoadingListCrawler:
         self.driver.get(LIST_URL)
         if not self._table_ready(timeout=60):
             raise LoginError("登入後仍讀不到清單頁，請確認帳號權限與網路")
+        self.ensure_chinese_ui()
+
+    def ensure_chinese_ui(self) -> bool:
+        """把介面切成中文。
+
+        容器裡每個 session 都是全新的瀏覽器 profile，這個站會回到預設的英文
+        介面（本機之所以一直是中文，是因為 chrome_profile 記住了偏好）。
+        英文介面下「出庫日期」變成「Outbound Date」、日期格式變成 MM/DD/YYYY、
+        日曆月份變成 January —— 與其把每個選擇器都做成雙語，不如先把語言切回來，
+        讓雲端跟本機看到同一個畫面。
+
+        切成功回 True。切不過去回 False，此時雙語選擇器會接手。
+        """
+        if self.driver.find_elements(By.XPATH, DATE_FIELD_ZH_XPATH):
+            return True  # 已經是中文
+
+        for btn in self.driver.find_elements(By.XPATH, LANG_BTN_XPATH):
+            try:
+                if not btn.is_displayed():
+                    continue
+                self.driver.execute_script("arguments[0].click();", btn)
+                time.sleep(1.5)
+
+                # 有些是下拉選單，點開後還要再選「中文」
+                for opt in self.driver.find_elements(By.XPATH, LANG_ZH_OPTION_XPATH):
+                    if opt.is_displayed():
+                        self.driver.execute_script("arguments[0].click();", opt)
+                        time.sleep(1.5)
+                        break
+
+                if self.driver.find_elements(By.XPATH, DATE_FIELD_ZH_XPATH):
+                    self.log("　已把介面語言切成中文")
+                    return True
+            except Exception:
+                continue
+
+        self.log("　⚠ 介面是英文且切不過去，改用英文欄位名稱繼續")
+        self.capture("介面語言切換失敗")
+        return False
 
     def _visible_submit(self, scope):
         buttons = scope.find_elements(By.CSS_SELECTOR, "button[type='submit']")
@@ -302,7 +400,7 @@ class LoadingListCrawler:
                     By.CSS_SELECTOR, ".q-date__navigation button span.block"
                 )
             ]
-            month = next((CN_MONTHS[t] for t in labels if t in CN_MONTHS), None)
+            month = next((MONTHS[t] for t in labels if t in MONTHS), None)
             year = next((int(t) for t in labels if t.isdigit() and len(t) == 4), None)
             if year is not None and month is not None:
                 return year, month
@@ -314,9 +412,9 @@ class LoadingListCrawler:
 
         失敗回 False，呼叫端會退回「逐頁掃描＋日期比對」，結果一樣正確。
         """
-        want = target.replace("-", "/")
+        want = datetime.strptime(target, "%Y-%m-%d").date()
         try:
-            if self.date_field_text().replace("-", "/") == want:
+            if parse_display_date(self.date_field_text()) == want:
                 return True  # 已經是目標日期，不用再點
         except Exception as e:
             # 這裡失敗通常代表整個篩選區塊沒渲染出來 —— 值得留一份現場，
@@ -375,7 +473,7 @@ class LoadingListCrawler:
             pass
         try:
             WebDriverWait(self.driver, 10).until(
-                lambda _: self.date_field_text().replace("-", "/") == want
+                lambda _: parse_display_date(self.date_field_text()) == want
             )
         except TimeoutException:
             self.log("　⚠ 已點日期但欄位沒更新，改用逐頁掃描")

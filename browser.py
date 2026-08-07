@@ -51,6 +51,11 @@ def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
     options.add_argument(f"--user-data-dir={profile_dir}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
 
+    # 語言鎖成繁中。容器的預設語系是 en-US，這個站會照瀏覽器語言決定介面，
+    # 而所有選擇器都是照中文介面寫的（本機之所以正常，是因為 chrome_profile
+    # 記住了偏好）。沒有這行的話整站會是英文，欄位標題全部對不上。
+    options.add_argument("--lang=zh-TW")
+
     download_dir.mkdir(parents=True, exist_ok=True)
     options.add_experimental_option(
         "prefs",
@@ -59,6 +64,8 @@ def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
             "download.prompt_for_download": False,
             "download.directory_upgrade": True,
             "plugins.always_open_pdf_externally": True,  # PDF 直接下載，不用內建檢視器開
+            # 跟 --lang 一起把 Accept-Language 也帶成繁中，兩條路都堵住
+            "intl.accept_languages": "zh-TW,zh,en-US,en",
         },
     )
 
