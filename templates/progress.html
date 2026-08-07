@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1 id="heading">正在下載 {{ target_date }} 的裝載表</h1>
+  <p class="sub" id="subtitle">請保持這個分頁開著，完成後這裡會出現下載按鈕。</p>
+
+  <div id="summary" class="summary" hidden></div>
+
+  <pre id="log" class="log">連線中 ...</pre>
+
+  <form id="download-form" action="{{ url_for('download') }}" method="get" hidden>
+    <button type="submit">下載 zip</button>
+  </form>
+
+  <form action="{{ url_for('finish') }}" method="post">
+    <button type="submit" class="ghost" id="finish-btn">結束並回首頁</button>
+  </form>
+</div>
+
+<style>
+  .log {
+    margin: 0;
+    max-height: 340px;
+    overflow-y: auto;
+    padding: 14px;
+    background: #0f1b26;
+    color: #d6e2ee;
+    border-radius: 6px;
+    font: 13px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .summary {
+    margin-bottom: 18px;
+    padding: 14px;
+    border-radius: 6px;
+    background: #eef6ff;
+    border: 1px solid #bcd9f5;
+    font-size: 14px;
+  }
+  .summary.bad { background: var(--danger-bg); border-color: #fecdca; color: var(--danger); }
+</style>
+
+<script>
+(function () {
+  const logEl = document.getElementById('log');
+  const headingEl = document.getElementById('heading');
+  const subtitleEl = document.getElementById('subtitle');
+  const summaryEl = document.getElementById('summary');
+  const downloadForm = document.getElementById('download-form');
+  const finishBtn = document.getElementById('finish-btn');
+  const targetDate = {{ target_date | tojson }};
+  let timer = null;
+
+  function stopPolling() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function render(data) {
+    if (data.logs && data.logs.length) {
+      // 只有內容變了才重寫，否則使用者往上捲的位置會一直被拉回去
+      const text = data.logs.join('\n');
+      if (logEl.textContent !== text) {
+        const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+        logEl.textContent = text;
+        if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+
+    if (data.state === 'done') {
+      stopPolling();
+      headingEl.textContent = '完成';
+      const failedNote = data.failed.length
+        ? `　未成功 ${data.failed.length} 筆：${data.failed.join(', ')}`
+        : '';
+      summaryEl.textContent =
+        `${targetDate}：找到 ${data.found} 筆，成功下載 ${data.downloaded} 筆。${failedNote}`;
+      summaryEl.hidden = false;
+      if (data.has_zip) {
+        subtitleEl.textContent = '按下面的按鈕把 zip 存到電腦裡。';
+        downloadForm.hidden = false;
+      } else {
+        subtitleEl.textContent = '這一天沒有可下載的裝載表。';
+      }
+      finishBtn.textContent = '結束並回首頁';
+    } else if (data.state === 'error') {
+      stopPolling();
+      headingEl.textContent = '執行中斷';
+      subtitleEl.textContent = '請確認資訊後回首頁重新開始；若持續失敗請把下面的訊息給管理者。';
+      summaryEl.textContent = data.error || '發生未知錯誤';
+      summaryEl.classList.add('bad');
+      summaryEl.hidden = false;
+    }
+  }
+
+  async function poll() {
+    try {
+      const res = await fetch('{{ url_for("api_status") }}', { cache: 'no-store' });
+      if (res.status === 410) {
+        stopPolling();
+        headingEl.textContent = '連線已逾時';
+        subtitleEl.textContent = '閒置太久，瀏覽器已經被回收。請回首頁重新開始。';
+        return;
+      }
+      if (!res.ok) return;
+      render(await res.json());
+    } catch (e) {
+      // 網路暫時斷掉不必吵使用者，下一輪會自己補上
+    }
+  }
+
+  poll();
+  timer = setInterval(poll, 2000);
+})();
+</script>
+{% endblock %}

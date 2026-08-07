@@ -1,0 +1,12 @@
+# 這個 repo 的範圍就是 web/ 這一層，上層單機版的東西（credentials.json、
+# chrome_profile/、給同事.zip、各日期的下載資料夾）本來就不在 repo 裡，
+# 不需要也不應該由這裡管。
+
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# 本機測試時 Flask 產生的東西
+instance/
+*.log

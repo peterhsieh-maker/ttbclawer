@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1>裝載表 PDF 下載</h1>
+  <p class="sub">用你自己的 ISM 帳號登入，系統會幫你把指定日期的裝載表全部抓下來、打包成 zip。</p>
+
+  <form method="post" action="{{ url_for('login') }}" autocomplete="off">
+    <label for="username">ISM 帳號</label>
+    <input type="text" id="username" name="username" required autofocus autocomplete="username">
+
+    <label for="password">密碼</label>
+    <input type="password" id="password" name="password" required autocomplete="current-password">
+
+    <label for="target_date">出庫日期</label>
+    <input type="date" id="target_date" name="target_date" value="{{ today }}" required>
+
+    <button type="submit">開始</button>
+  </form>
+
+  <div class="note">
+    <strong>接下來會發生什麼</strong>
+    <ul>
+      <li>送出後，ISM 會寄一封驗證碼到你的信箱，下一頁填進去就好。</li>
+      <li>抓取過程約需幾分鐘，請不要關閉分頁。</li>
+      <li>你的帳號密碼只用來登入 ISM，不會被儲存或記錄；工作結束後瀏覽器連同登入狀態一併銷毀。</li>
+    </ul>
+  </div>
+</div>
+{% endblock %}

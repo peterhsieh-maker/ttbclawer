@@ -1,0 +1,507 @@
+"""無互動版爬蟲：改寫自單機版 download_pdf.py / runner.py。
+
+選擇器與流程都沿用單機版（那些是實測過的），主要改三件事：
+
+1. 沒有任何 input() / tkinter：伺服器上 stdin 是空的，input() 會直接 EOFError。
+2. 狀態綁在 LoadingListCrawler 實例上，不用模組全域變數 —— 網站上多個使用者
+   會同時各跑各的，全域的 TARGET_DATE / DOWNLOAD_DIR 會互相蓋掉。
+3. 登入拆成 submit_credentials() / submit_mfa_code() 兩段，中間可以停下來等
+   使用者從網頁把郵件驗證碼填進來。
+"""
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    ElementNotInteractableException,
+    TimeoutException,
+)
+
+LIST_URL = "https://ism.tigerairtw.com/6757admin16888/flight-loading-list"
+MAX_PAGES = 50  # 安全上限：最多往後翻幾頁，避免日期太舊翻不完
+
+# 詳情頁「下載裝載表 PDF 版」按鈕（同時涵蓋 button / a / Quasar 的 .q-btn div）
+PDF_BTN_XPATH = (
+    "//*[(self::button or self::a or contains(@class,'q-btn'))"
+    " and contains(normalize-space(.), '下載裝載表 PDF')]"
+)
+
+# 清單上方「出庫日期」篩選欄位（用底下的 label 文字精準定位那個 q-field）
+DATE_FIELD_XPATH = (
+    "//label[contains(@class,'q-field')]"
+    "[.//div[contains(@class,'q-field__label') and normalize-space(text())='出庫日期']]"
+)
+
+# 詳情對話框右上角的「關閉(X)」按鈕（icon 是 ti-close）
+DIALOG_CLOSE_XPATH = (
+    "//*[contains(@class,'q-dialog')]//button[.//i[contains(@class,'ti-close')]]"
+)
+
+# Quasar 日曆導覽列的中文月份 → 數字
+CN_MONTHS = {
+    "一月": 1, "二月": 2, "三月": 3, "四月": 4, "五月": 5, "六月": 6,
+    "七月": 7, "八月": 8, "九月": 9, "十月": 10, "十一月": 11, "十二月": 12,
+}
+
+
+class LoginError(RuntimeError):
+    """登入流程走不下去（找不到欄位、沒進 MFA 頁等）。"""
+
+
+class MfaRejected(RuntimeError):
+    """驗證碼填了但沒通過 —— 可以讓使用者在同一個 session 再試一次。"""
+
+
+@dataclass
+class RunResult:
+    """一次下載任務的結果。"""
+
+    target_date: str
+    found: int = 0
+    downloaded: int = 0
+    failed: list[str] = field(default_factory=list)
+
+
+def norm(d: str) -> str:
+    """把日期統一成 YYYY-MM-DD 方便比較。"""
+    return d.strip().replace("/", "-")
+
+
+class LoadingListCrawler:
+    """一個使用者、一個瀏覽器、一次任務。
+
+    log 是進度回呼：每產生一行進度就丟給呼叫端（網頁靠它顯示即時進度）。
+    """
+
+    def __init__(self, driver, download_dir: Path, log: Callable[[str], None]):
+        self.driver = driver
+        self.download_dir = Path(download_dir)
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        self.log = log
+
+    # ---------- 登入 ----------
+
+    def open_list_page(self) -> bool:
+        """前往清單頁。已經是登入狀態（表格出得來）回 True。"""
+        self.driver.get(LIST_URL)
+        return self._table_ready(timeout=8)
+
+    def submit_credentials(self, username: str, password: str) -> bool:
+        """在登入頁填帳密並送出。
+
+        回傳 True 表示需要接著填郵件驗證碼；False 表示已直接進入清單頁。
+        帳密只在這個函式的參數裡存在，不會被記到實例或紀錄上。
+        """
+        try:
+            password_input = WebDriverWait(self.driver, 20).until(
+                EC.visibility_of_element_located(
+                    (By.CSS_SELECTOR, "input[type='password']")
+                )
+            )
+        except TimeoutException as exc:
+            raise LoginError("開不了登入頁，或頁面上找不到密碼欄位") from exc
+
+        try:
+            form = password_input.find_element(By.XPATH, "./ancestor::form[1]")
+        except Exception:
+            form = self.driver
+
+        account_inputs = form.find_elements(
+            By.CSS_SELECTOR, "input[type='text'], input[type='email']"
+        )
+        account_input = next(
+            (field_el for field_el in account_inputs if field_el.is_displayed()), None
+        )
+        if account_input is None:
+            raise LoginError("登入頁上找不到帳號欄位")
+
+        account_input.clear()
+        account_input.send_keys(username)
+        password_input.clear()
+        password_input.send_keys(password)
+
+        submit_button = self._visible_submit(form)
+        if submit_button is None:
+            raise LoginError("登入頁上找不到登入按鈕")
+        submit_button.click()
+
+        # 帳密對的話會進 MFA 頁；有些情況（session 還在）會直接進清單頁。
+        try:
+            WebDriverWait(self.driver, 30).until(
+                lambda d: "/mfa-verify" in d.current_url
+                or bool(d.find_elements(By.CSS_SELECTOR, "table.q-table tbody tr.q-tr"))
+            )
+        except TimeoutException as exc:
+            raise LoginError(
+                "送出帳號密碼後既沒進驗證碼頁、也沒進清單頁，請確認帳號密碼是否正確"
+            ) from exc
+
+        return "/mfa-verify" in self.driver.current_url
+
+    def submit_mfa_code(self, code: str) -> None:
+        """把使用者填的郵件驗證碼送出。沒通過就丟 MfaRejected，可重試。"""
+        try:
+            code_input = WebDriverWait(self.driver, 15).until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, "input[type='text']"))
+            )
+        except TimeoutException as exc:
+            raise LoginError("驗證碼頁上找不到輸入欄位") from exc
+
+        try:
+            form = code_input.find_element(By.XPATH, "./ancestor::form[1]")
+        except Exception:
+            form = self.driver
+
+        code_input.clear()
+        code_input.send_keys(code)
+
+        submit_button = self._visible_submit(form)
+        if submit_button is None:
+            raise LoginError("驗證碼頁上找不到驗證按鈕")
+        submit_button.click()
+
+        try:
+            WebDriverWait(self.driver, 30).until(
+                lambda d: "/mfa-verify" not in d.current_url
+                or bool(d.find_elements(By.CSS_SELECTOR, "table.q-table tbody tr.q-tr"))
+            )
+        except TimeoutException as exc:
+            raise MfaRejected("驗證碼不正確或已過期") from exc
+
+    def ensure_list_page(self) -> None:
+        """確認停在清單頁；沒有就重載一次。登入後 / 跑到一半掉出去時用。"""
+        self.driver.get(LIST_URL)
+        if not self._table_ready(timeout=60):
+            raise LoginError("登入後仍讀不到清單頁，請確認帳號權限與網路")
+
+    def _visible_submit(self, scope):
+        buttons = scope.find_elements(By.CSS_SELECTOR, "button[type='submit']")
+        return next(
+            (b for b in buttons if b.is_displayed() and b.is_enabled()),
+            None,
+        )
+
+    def _table_ready(self, timeout: int) -> bool:
+        """在 timeout 秒內等清單表格出現。"""
+        try:
+            WebDriverWait(self.driver, timeout).until(
+                EC.presence_of_all_elements_located(
+                    (By.CSS_SELECTOR, "table.q-table tbody tr.q-tr")
+                )
+            )
+            return True
+        except TimeoutException:
+            return False
+
+    # ---------- 清單頁操作 ----------
+
+    def read_rows(self) -> list[tuple[str, str]]:
+        """回傳目前頁面每一列的 (裝載表編號, 出庫日期)。"""
+        out = []
+        rows = self.driver.find_elements(By.CSS_SELECTOR, "table.q-table tbody tr.q-tr")
+        for r in rows:
+            cells = r.find_elements(By.CSS_SELECTOR, "td.q-td")
+            if len(cells) >= 3:
+                out.append((cells[1].text.strip(), norm(cells[2].text)))
+        return out
+
+    def goto_next_page(self) -> bool:
+        """按「下一頁」。成功回 True；已是最後一頁回 False。"""
+        for b in self.driver.find_elements(
+            By.CSS_SELECTOR, "div.q-table__bottom button"
+        ):
+            if not b.find_elements(By.CSS_SELECTOR, "i.ti-angle-right"):
+                continue
+            if b.get_attribute("disabled") or not b.is_enabled():
+                return False
+            b.click()
+            time.sleep(1.2)
+            return True
+        return False
+
+    def on_list_page(self) -> bool:
+        """目前是否還停在清單頁（用『出庫日期』篩選欄位是否存在來判斷）。"""
+        return bool(self.driver.find_elements(By.XPATH, DATE_FIELD_XPATH))
+
+    def date_field_text(self) -> str:
+        """『出庫日期』欄位目前顯示的文字。"""
+        field_el = self.driver.find_element(By.XPATH, DATE_FIELD_XPATH)
+        return field_el.find_element(By.CSS_SELECTOR, "div.q-field__native").text.strip()
+
+    def _popup_year_month(self, popup) -> tuple[int, int]:
+        """讀日曆彈窗導覽列目前顯示的 (年, 月)；沒渲染好會輪詢等。"""
+        for _ in range(20):  # 最多等約 4 秒
+            labels = [
+                e.text.strip()
+                for e in popup.find_elements(
+                    By.CSS_SELECTOR, ".q-date__navigation button span.block"
+                )
+            ]
+            month = next((CN_MONTHS[t] for t in labels if t in CN_MONTHS), None)
+            year = next((int(t) for t in labels if t.isdigit() and len(t) == 4), None)
+            if year is not None and month is not None:
+                return year, month
+            time.sleep(0.2)
+        raise RuntimeError("讀不到日曆的年月（導覽列還沒渲染好）")
+
+    def apply_date_filter(self, target: str) -> bool:
+        """用日曆彈窗把『出庫日期』設成 target。
+
+        失敗回 False，呼叫端會退回「逐頁掃描＋日期比對」，結果一樣正確。
+        """
+        want = target.replace("-", "/")
+        try:
+            if self.date_field_text().replace("-", "/") == want:
+                return True  # 已經是目標日期，不用再點
+        except Exception:
+            return False
+
+        y, m, d = (int(x) for x in target.split("-"))
+        try:
+            field_el = self.driver.find_element(By.XPATH, DATE_FIELD_XPATH)
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center'});", field_el
+            )
+            field_el.find_element(By.CSS_SELECTOR, "i.ti-calendar").click()
+            popup = WebDriverWait(self.driver, 10).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".q-date"))
+            )
+        except Exception:
+            self.log("　⚠ 打不開出庫日期日曆，改用逐頁掃描")
+            return False
+
+        try:
+            # 用「月份」左右箭頭移到目標年月（跨年也行）
+            cur_y, cur_m = self._popup_year_month(popup)
+            delta = (y - cur_y) * 12 + (m - cur_m)
+            for _ in range(abs(delta)):
+                # arrows 順序固定：[上個月, 下個月, 去年, 明年]，每次重抓避免動畫 stale
+                arrows = popup.find_elements(By.CSS_SELECTOR, ".q-date__arrow button")
+                (arrows[1] if delta > 0 else arrows[0]).click()
+                time.sleep(0.35)
+
+            # 點目標「日」：只點本月的格子（--in）；--fill 是上/下個月補白，不能點
+            clicked = False
+            for btn in popup.find_elements(
+                By.CSS_SELECTOR, ".q-date__calendar-item--in button"
+            ):
+                if btn.text.strip() == str(d):
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({block:'center'});", btn
+                    )
+                    btn.click()
+                    clicked = True
+                    break
+            if not clicked:
+                self.log(f"　⚠ 日曆裡找不到 {d} 號，改用逐頁掃描")
+                return False
+        except Exception as e:
+            self.log(f"　⚠ 操作日期日曆時出錯（{e}），改用逐頁掃描")
+            return False
+
+        # 點頁面標題（無副作用）把日曆關掉，再等欄位確實更新成目標日期
+        try:
+            self.driver.find_element(By.CSS_SELECTOR, "div.text-subtitle1").click()
+        except Exception:
+            pass
+        try:
+            WebDriverWait(self.driver, 10).until(
+                lambda _: self.date_field_text().replace("-", "/") == want
+            )
+        except TimeoutException:
+            self.log("　⚠ 已點日期但欄位沒更新，改用逐頁掃描")
+            return False
+        time.sleep(1.2)  # 等表格依新篩選重整
+        return True
+
+    # ---------- 下載 ----------
+
+    def _wait_loading_done(self, timeout: int = 25) -> None:
+        """等轉圈圈遮罩消失；等不到就算了，交給後面的點擊重試。"""
+        try:
+            WebDriverWait(self.driver, timeout).until(
+                lambda d: not d.find_elements(By.CSS_SELECTOR, ".q-inner-loading")
+            )
+        except TimeoutException:
+            pass
+
+    def _close_detail_dialog(self, timeout: int = 8) -> None:
+        """關掉詳情對話框。
+
+        「檢視」開的是 persistent 的 Quasar modal，ESC／點遮罩都關不掉，
+        只能點右上角的關閉(X)。不關會擋住下一筆的「檢視」。
+        """
+        gone = lambda d: not d.find_elements(By.XPATH, DIALOG_CLOSE_XPATH)
+        if gone(self.driver):
+            return
+
+        for _ in range(3):
+            btns = self.driver.find_elements(By.XPATH, DIALOG_CLOSE_XPATH)
+            if not btns:
+                return
+            try:
+                # 用 JS 點，避免被自己的 ripple/動畫擋到
+                self.driver.execute_script("arguments[0].click();", btns[0])
+            except Exception:
+                pass
+            try:
+                WebDriverWait(self.driver, timeout).until(gone)
+                return
+            except TimeoutException:
+                continue
+
+        try:  # 最後手段：ESC
+            ActionChains(self.driver).send_keys(Keys.ESCAPE).perform()
+            WebDriverWait(self.driver, 2).until(gone)
+            return
+        except TimeoutException:
+            pass
+        self.log("　⚠ 詳情對話框關不掉，可能影響下一筆")
+
+    def _click_robust(self, el) -> None:
+        """點一個元素；被遮罩擋住或還沒可互動，就退回用 JS 強制點。"""
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+        try:
+            el.click()
+        except (ElementClickInterceptedException, ElementNotInteractableException):
+            self._wait_loading_done(timeout=10)
+            try:
+                el.click()
+            except (ElementClickInterceptedException, ElementNotInteractableException):
+                self.driver.execute_script("arguments[0].click();", el)
+
+    def _wait_for_download(self, before: set[Path], timeout: int = 90) -> list[Path]:
+        """等下載完成（沒有 .crdownload 暫存檔）。"""
+        for _ in range(timeout):
+            time.sleep(1)
+            new = list(set(self.download_dir.iterdir()) - before)
+            if new and not any(f.suffix == ".crdownload" for f in new):
+                return new
+        return []
+
+    def download_row(self, num: str) -> bool:
+        """在目前頁面找到 num 那一列，點檢視 → 下載 PDF。"""
+        target_row = None
+        for r in self.driver.find_elements(By.CSS_SELECTOR, "table.q-table tbody tr.q-tr"):
+            cells = r.find_elements(By.CSS_SELECTOR, "td.q-td")
+            if len(cells) >= 2 and cells[1].text.strip() == num:
+                target_row = r
+                break
+        if target_row is None:
+            self.log(f"　✗ {num}：在目前頁面找不到，跳過")
+            return False
+
+        handles_before = self.driver.window_handles[:]
+        view_btn = target_row.find_element(
+            By.CSS_SELECTOR, "td.td-controls button:nth-of-type(1)"
+        )
+        self.driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center'});", target_row
+        )
+        self._close_detail_dialog()  # 確保沒有殘留遮罩擋住「檢視」
+        try:
+            view_btn.click()
+        except ElementClickInterceptedException:
+            self.driver.execute_script("arguments[0].click();", view_btn)
+        time.sleep(1)
+
+        # 有些站會跳新分頁
+        new_tab = len(self.driver.window_handles) > len(handles_before)
+        if new_tab:
+            new_handle = next(
+                h for h in self.driver.window_handles if h not in handles_before
+            )
+            self.driver.switch_to.window(new_handle)
+
+        ok = False
+        try:
+            pdf_btn = WebDriverWait(self.driver, 20).until(
+                EC.element_to_be_clickable((By.XPATH, PDF_BTN_XPATH))
+            )
+            self._wait_loading_done()  # 等對話框內容載完再點
+            files_before = set(self.download_dir.iterdir())
+            self._click_robust(pdf_btn)
+            new_files = self._wait_for_download(files_before)
+            if new_files:
+                self.log(f"　✓ {num}")
+                ok = True
+            else:
+                self.log(f"　✗ {num}：點了下載但等 90 秒沒檔案")
+        except TimeoutException:
+            self.log(f"　✗ {num}：詳情頁找不到「下載裝載表 PDF」按鈕")
+
+        # 收尾：詳情若是新分頁就關分頁；若是 Modal 對話框就關對話框（本站是這種）
+        if new_tab:
+            self.driver.close()
+            self.driver.switch_to.window(handles_before[0])
+        else:
+            self._close_detail_dialog()
+        return ok
+
+    def run(self, target_date: str, should_stop: Callable[[], bool] = lambda: False) -> RunResult:
+        """抓 target_date（YYYY-MM-DD）當天的全部裝載表 PDF。
+
+        should_stop 讓呼叫端可以中途喊停（使用者離開、session 逾時）。
+        """
+        result = RunResult(target_date=target_date)
+        self.log(f"目標出庫日期：{target_date}")
+
+        if self.apply_date_filter(target_date):
+            self.log(f"　已用出庫日期篩選成 {target_date}，開始逐頁下載")
+        else:
+            self.log("　（日期篩選未生效，改用逐頁掃描＋日期比對，結果仍正確）")
+
+        processed: set[str] = set()
+        pages_without_progress = 0
+        while not should_stop():
+            # 在目前頁面找下一筆「未處理、且出庫日期符合」的
+            target = None
+            saw_older = False
+            for num, row_date in self.read_rows():
+                if row_date < target_date:
+                    saw_older = True  # 已翻到更舊的日期，後面不會再有符合的
+                    break
+                if row_date == target_date and num not in processed:
+                    target = num
+                    break
+
+            if target is None:
+                if saw_older:
+                    break  # 掃過所有符合的了
+                pages_without_progress += 1
+                if pages_without_progress > MAX_PAGES:
+                    self.log(f"　⚠ 連翻 {MAX_PAGES} 頁都沒有可處理的，停止")
+                    break
+                if not self.goto_next_page():
+                    break  # 已是最後一頁
+                continue
+
+            pages_without_progress = 0
+            processed.add(target)  # 先標記，不論成敗都不會卡在同一筆
+            if (self.download_dir / f"{target}.pdf").exists():
+                self.log(f"略過 {target}（已下載過）")
+                result.downloaded += 1
+            else:
+                self.log(f"處理 {target} ...")
+                if self.download_row(target):
+                    result.downloaded += 1
+                else:
+                    result.failed.append(target)
+
+            # 萬一詳情是在同分頁打開（離開了清單頁），重載＋重新篩選回到第 1 頁；
+            # processed 會略過已下載的，不會重抓。
+            if not self.on_list_page():
+                self.log("　（偵測到離開清單頁，重新載入並套用篩選後續跑）")
+                self.ensure_list_page()
+                self.apply_date_filter(target_date)
+
+        result.found = len(processed)
+        return result

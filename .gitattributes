@@ -1,0 +1,3 @@
+# 這個 repo 會被 build 成 Linux container，換行符一律用 LF，
+# 免得在 Windows 上 commit 出 CRLF、進到容器裡讓 shell 或 Dockerfile 出怪事。
+* text=auto eol=lf

@@ -1,0 +1,170 @@
+"""管理每個使用者的瀏覽器 session。
+
+一個使用者從填帳密到下載 zip 是好幾個 HTTP request，中間那顆 Chrome 必須
+一直活著（登入狀態在它身上），所以要有東西替 request 之間保管它 —— 就是這裡。
+
+三件事是這個模組存在的理由：
+
+1. 跨 request 保管 driver，並用狀態機擋住亂序操作（還沒登入就想下載之類）。
+2. 限制同時開幾顆 Chrome。每顆大約吃 300–500MB，不設上限會直接把容器打爆。
+3. 逾時清理。使用者關掉分頁就不會再回來了，沒人收屍的話 Chrome 會一直堆著。
+"""
+
+import secrets
+import shutil
+import threading
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Optional
+
+import browser
+from crawler import LoadingListCrawler, RunResult
+
+
+class State(str, Enum):
+    NEED_LOGIN = "need_login"    # 剛建立，等帳密
+    NEED_MFA = "need_mfa"        # 帳密已送出，等郵件驗證碼
+    READY = "ready"              # 已登入，等挑日期
+    RUNNING = "running"          # 下載中
+    DONE = "done"                # 跑完，zip 可下載
+    ERROR = "error"              # 出錯，訊息在 error 欄位
+
+
+@dataclass
+class Session:
+    sid: str
+    state: State = State.NEED_LOGIN
+    created_at: float = field(default_factory=time.time)
+    last_seen: float = field(default_factory=time.time)
+
+    driver: object = None
+    profile_dir: Optional[Path] = None
+    work_dir: Optional[Path] = None
+    crawler: Optional[LoadingListCrawler] = None
+
+    target_date: str = ""
+    logs: list[str] = field(default_factory=list)
+    result: Optional[RunResult] = None
+    zip_path: Optional[Path] = None
+    error: str = ""
+
+    _stop: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def log(self, line: str) -> None:
+        with self._lock:
+            self.logs.append(line)
+            # 進度只是給人看的，留最後 500 行就夠，不然長任務會一直長
+            if len(self.logs) > 500:
+                del self.logs[:-500]
+
+    def snapshot(self) -> dict:
+        """給前端輪詢用的狀態快照。刻意不含 driver、帳密之類的東西。"""
+        with self._lock:
+            return {
+                "state": self.state.value,
+                "logs": list(self.logs),
+                "error": self.error,
+                "target_date": self.target_date,
+                "found": self.result.found if self.result else 0,
+                "downloaded": self.result.downloaded if self.result else 0,
+                "failed": list(self.result.failed) if self.result else [],
+                "has_zip": self.zip_path is not None and self.zip_path.exists(),
+            }
+
+    def should_stop(self) -> bool:
+        return self._stop
+
+
+class SessionManager:
+    """建立、查詢、回收 session。所有公開方法都是 thread-safe。"""
+
+    def __init__(self, max_sessions: int = 3, idle_timeout: int = 900):
+        self.max_sessions = max_sessions
+        self.idle_timeout = idle_timeout  # 幾秒沒動靜就回收
+        self._sessions: dict[str, Session] = {}
+        self._lock = threading.Lock()
+        self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
+        self._reaper.start()
+
+    # ---------- 建立與取得 ----------
+
+    def create(self) -> Session:
+        """開一個新 session 並啟動瀏覽器。超過同時上限會丟 RuntimeError。"""
+        with self._lock:
+            if len(self._sessions) >= self.max_sessions:
+                raise RuntimeError(
+                    f"目前同時有 {len(self._sessions)} 個人在使用（上限 {self.max_sessions}），"
+                    "請稍後再試。"
+                )
+            sid = secrets.token_urlsafe(32)
+            session = Session(sid=sid)
+            self._sessions[sid] = session  # 先占位，避免同時湧入時超額
+
+        try:
+            session.profile_dir = browser.create_profile_dir()
+            session.work_dir = session.profile_dir.parent / f"work_{sid[:12]}"
+            download_dir = session.work_dir / "pdf"
+            download_dir.mkdir(parents=True, exist_ok=True)
+
+            session.driver = browser.create_driver(session.profile_dir, download_dir)
+            session.crawler = LoadingListCrawler(
+                session.driver, download_dir, session.log
+            )
+        except Exception:
+            self.destroy(sid)
+            raise
+
+        return session
+
+    def get(self, sid: str | None) -> Optional[Session]:
+        """取得 session 並更新活躍時間。找不到回 None。"""
+        if not sid:
+            return None
+        with self._lock:
+            session = self._sessions.get(sid)
+        if session is not None:
+            session.last_seen = time.time()
+        return session
+
+    def destroy(self, sid: str) -> None:
+        """關瀏覽器、刪暫存檔、移出管理表。重複呼叫是安全的。"""
+        with self._lock:
+            session = self._sessions.pop(sid, None)
+        if session is None:
+            return
+
+        session._stop = True
+        if session.driver is not None:
+            browser.quit_driver(session.driver, session.profile_dir)
+        elif session.profile_dir is not None:
+            shutil.rmtree(session.profile_dir, ignore_errors=True)
+        if session.work_dir is not None:
+            shutil.rmtree(session.work_dir, ignore_errors=True)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._sessions)
+
+    # ---------- 逾時回收 ----------
+
+    def _reap_loop(self) -> None:
+        while True:
+            time.sleep(30)
+            try:
+                self._reap_once()
+            except Exception:
+                pass  # 收屍執行緒不能死
+
+    def _reap_once(self) -> None:
+        now = time.time()
+        with self._lock:
+            stale = [
+                sid
+                for sid, s in self._sessions.items()
+                if now - s.last_seen > self.idle_timeout
+            ]
+        for sid in stale:
+            self.destroy(sid)
