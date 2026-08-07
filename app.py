@@ -21,6 +21,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from flask import (
     Flask,
@@ -288,14 +290,19 @@ def selftest():
     driver = None
     profile = None
 
-    def step(name, fn):
+    def step(name, fn, report=True):
+        """跑一步並記錄耗時。
+
+        report=False 表示回傳值不放進 JSON —— WebDriver 之類的物件不可序列化，
+        放進去會讓整個回應在 jsonify 時爆掉（變成 500，反而看不到任何診斷）。
+        """
         t0 = time.monotonic()
         try:
             value = fn()
-            steps.append(
-                {"step": name, "ok": True, "seconds": round(time.monotonic() - t0, 1),
-                 "value": value}
-            )
+            entry = {"step": name, "ok": True, "seconds": round(time.monotonic() - t0, 1)}
+            if report:
+                entry["value"] = value
+            steps.append(entry)
             return value
         except Exception as e:
             steps.append(
@@ -310,15 +317,26 @@ def selftest():
         profile = Path(profile)
         dl = profile.parent / "selftest_dl"
 
-        driver = step("啟動 headless Chrome", lambda: browser.create_driver(profile, dl))
+        driver = step(
+            "啟動 headless Chrome",
+            lambda: browser.create_driver(profile, dl),
+            report=False,  # WebDriver 物件不可 JSON 序列化
+        )
         step("Chrome 版本", lambda: driver.capabilities.get("browserVersion"))
         step("瀏覽器語言", lambda: driver.execute_script("return navigator.languages"))
         step("連線到 ISM 登入頁", lambda: driver.get(LIST_URL) or "已載入")
         step("最終網址", lambda: driver.current_url)
         step("頁面標題", lambda: driver.title)
+        # 這是 Vue SPA，HTML 回來之後還要跑一輪才會有表單，太早查會全部是 0
         step(
-            "找得到密碼欄位嗎",
-            lambda: len(driver.find_elements(By.CSS_SELECTOR, "input[type='password']")),
+            "等待 SPA 渲染出密碼欄位",
+            lambda: WebDriverWait(driver, 30)
+            .until(
+                EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "input[type='password']")
+                )
+            )
+            and "已出現",
         )
         step(
             "頁面文字（判斷中英文）",

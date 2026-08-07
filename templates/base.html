@@ -79,14 +79,17 @@
   }
   .note ul { margin: 8px 0 0; padding-left: 18px; }
 
-  /* 等待遮罩：送出帳密與驗證碼那兩段都要等 Selenium 幾十秒，
-     沒有回饋的話使用者會以為當掉，然後重按送出。 */
+  /* 等待遮罩：送出表單後蓋住畫面，避免使用者以為沒反應而重複送出。 */
   .overlay {
     position: fixed; inset: 0; z-index: 50;
     display: flex; align-items: center; justify-content: center;
     background: rgba(244, 246, 248, .93);
     backdrop-filter: blur(2px);
   }
+  /* 這行是必要的，不是保險。HTML 的 hidden 屬性靠瀏覽器預設樣式表的
+     [hidden]{display:none} 生效，而作者樣式一律勝過預設樣式 —— 少了這行，
+     上面的 display:flex 會贏，遮罩就永遠蓋在畫面上轉圈並攔截所有點擊。 */
+  .overlay[hidden] { display: none; }
   .overlay .box { text-align: center; padding: 24px; max-width: 380px; }
   .overlay .big { margin: 18px 0 8px; font-size: 16px; font-weight: 600; }
   .overlay .small { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.7; }
@@ -98,6 +101,22 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
 </style>
+<script>
+// 必須定義在 <head>：各頁面的 script 位在 body 區塊內、會先於 body 尾端的
+// script 執行，函式定義若放在後面，呼叫時會直接 ReferenceError。
+// 表單送出後鎖住畫面並顯示轉圈 —— 這幾個動作後端要跑 Selenium，會等一段時間。
+function bindWaitOverlay(formId, btnId, title, note) {
+  const form = document.getElementById(formId);
+  if (!form) return;
+  form.addEventListener('submit', function () {
+    document.getElementById('app-overlay-title').textContent = title;
+    document.getElementById('app-overlay-note').innerHTML = note;
+    document.getElementById('app-overlay').hidden = false;
+    const btn = document.getElementById(btnId);
+    if (btn) { btn.disabled = true; btn.textContent = '處理中 ...'; }
+  });
+}
+</script>
 </head>
 <body>
 <div class="wrap">
@@ -115,20 +134,6 @@
   </div>
 </div>
 
-<script>
-// 表單送出後鎖住畫面並顯示轉圈：這幾個動作後端要跑 Selenium，會等很久。
-function bindWaitOverlay(formId, btnId, title, note) {
-  const form = document.getElementById(formId);
-  if (!form) return;
-  form.addEventListener('submit', function () {
-    document.getElementById('app-overlay-title').textContent = title;
-    document.getElementById('app-overlay-note').innerHTML = note;
-    document.getElementById('app-overlay').hidden = false;
-    const btn = document.getElementById(btnId);
-    if (btn) { btn.disabled = true; btn.textContent = '處理中 ...'; }
-  });
-}
-</script>
 {% block scripts %}{% endblock %}
 </body>
 </html>
