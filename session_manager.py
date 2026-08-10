@@ -51,6 +51,7 @@ class Session:
     driver: object = None
     profile_dir: Optional[Path] = None
     profile_key: Optional[str] = None   # 有值＝用的是該帳號的持久 profile
+    profile_reused: bool = False        # 這顆 profile 之前存過登入痕跡嗎
     work_dir: Optional[Path] = None
     crawler: Optional[LoadingListCrawler] = None
 
@@ -151,6 +152,8 @@ class SessionManager:
             session.profile_dir, session.profile_key = browser.acquire_user_profile(
                 username
             )
+            # 要在開瀏覽器「之前」判斷，Chrome 一啟動就會往裡面寫東西
+            session.profile_reused = browser.profile_has_state(session.profile_dir)
             session.work_dir = Path(tempfile.gettempdir()) / f"ism_work_{sid[:12]}"
             download_dir = session.work_dir / "files"
             download_dir.mkdir(parents=True, exist_ok=True)

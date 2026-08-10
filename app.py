@@ -151,6 +151,14 @@ def _do_login(sess, username: str, password: str) -> None:
     帳密只以參數形式存在於這個執行緒的 frame，不會寫到 session 物件上。
     """
     try:
+        # 把 profile 狀態寫進 log：日後又開始每次都要驗證碼時，這一行直接
+        # 分辨是「沒沿用到上次的登入狀態」還是「沿用了但 ISM 仍要求驗證」。
+        if sess.profile_key is None:
+            sess.log("（這個帳號已有另一個工作在跑，本次用全新瀏覽器，需要重新驗證）")
+        elif sess.profile_reused:
+            sess.log("已沿用你上次的瀏覽器登入狀態")
+        else:
+            sess.log("這個帳號第一次在本機登入，會需要郵件驗證碼")
         sess.log("正在開啟瀏覽器並連線到 ISM ...")
         # profile 改成每個帳號持久保存後，登入狀態常常還在。這裡若不先判斷就
         # 直接送帳密，會在沒有密碼欄位的清單頁上白等 20 秒再報錯。
@@ -439,7 +447,9 @@ def selftest():
         ok = False
     finally:
         if driver is not None:
-            browser.quit_driver(driver, profile)
+            # 自我檢測用的是一次性的暫存 profile，該刪。這裡明寫出來，是因為
+            # 「忘記帶 delete、吃到預設值」正是持久 profile 失效過的原因。
+            browser.quit_driver(driver, profile, delete=True)
         elif profile is not None:
             shutil.rmtree(profile, ignore_errors=True)
         _selftest_lock.release()
@@ -503,8 +513,14 @@ def _run_job(sess) -> None:
     finally:
         # 任務結束就不需要瀏覽器了，先放掉記憶體（一顆約 300-500MB）；
         # zip 還在 work_dir 裡留著給人下載，等 session 回收時才一起刪。
+        #
+        # delete 一定要跟著 profile_key 判斷：持久 profile 就是「記住這台裝置」
+        # 的憑據，刪掉的話下次登入又要重新驗證碼 —— 這裡漏掉一次，整個持久化
+        # 就等於沒做。
         if sess.driver is not None:
-            browser.quit_driver(sess.driver, sess.profile_dir)
+            browser.quit_driver(
+                sess.driver, sess.profile_dir, delete=sess.profile_key is None
+            )
             sess.driver = None
             sess.profile_dir = None
 

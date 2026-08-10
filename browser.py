@@ -69,6 +69,18 @@ def acquire_user_profile(username: str) -> tuple[Path, str | None]:
     return path, key
 
 
+def profile_has_state(path: Path) -> bool:
+    """這顆 profile 之前用過嗎（裡面有沒有存下登入痕跡）。
+
+    剛建好的空資料夾回 False，用過的回 True。用來在 log 上直接講清楚
+    「這次有沒有沿用上次的登入狀態」—— 持久化一旦又失效，看 log 就知道。
+    """
+    try:
+        return any(path.iterdir())
+    except OSError:
+        return False
+
+
 def release_user_profile(key: str | None) -> None:
     """把持久 profile 還回去（資料夾保留，下次同一個帳號再用）。"""
     if not key:
