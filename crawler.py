@@ -39,7 +39,11 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
 
 # 出錯時最多留幾張現場截圖給 /debug 看。截圖是 base64 存在記憶體裡，
 # 一張 1920x1080 大約 100-200KB，留太多會把容器記憶體吃掉。
-MAX_CAPTURES = int(os.environ.get("MAX_CAPTURES", "4"))
+MAX_CAPTURES = int(os.environ.get("MAX_CAPTURES", "6"))
+
+# 畫面上出現幾個中文字就算中文介面。實測英文介面下只剩使用者名字之類的
+# 零星中文（約 10 個字），中文介面則是幾十上百個。
+CJK_THRESHOLD = int(os.environ.get("CJK_THRESHOLD", "25"))
 
 # ---- 選擇器 ----
 #
@@ -207,6 +211,56 @@ class LoadingListCrawler:
                     pass
             info["buttons"] = texts[:40]
 
+            # 每個表單欄位叫什麼、現在顯示什麼、有沒有日曆 icon。
+            # 寫選擇器需要的就是這份清單 —— 光看截圖猜不出 class。
+            fields = []
+            for f in self.driver.find_elements(By.CSS_SELECTOR, "label.q-field, div.q-field"):
+                try:
+                    if not f.is_displayed():
+                        continue
+                    label = f.find_elements(By.CSS_SELECTOR, ".q-field__label")
+                    native = f.find_elements(By.CSS_SELECTOR, ".q-field__native")
+                    icons = [
+                        i.get_attribute("class") or ""
+                        for i in f.find_elements(By.CSS_SELECTOR, "i")
+                    ]
+                    fields.append({
+                        "label": label[0].text.strip() if label else "",
+                        "value": native[0].text.strip()[:60] if native else "",
+                        "calendar": any("calendar" in c for c in icons),
+                        "icons": " ".join(icons)[:120],
+                    })
+                except Exception:
+                    pass
+            info["fields"] = fields[:25]
+
+            # 真正的 <input>：placeholder 常常透露格式（例如 MM/DD/YYYY - MM/DD/YYYY
+            # 就代表是「一個欄位選一段區間」而不是兩個獨立欄位）
+            inputs = []
+            for i in self.driver.find_elements(By.CSS_SELECTOR, "input"):
+                try:
+                    if not i.is_displayed():
+                        continue
+                    inputs.append({
+                        "type": i.get_attribute("type") or "",
+                        "placeholder": i.get_attribute("placeholder") or "",
+                        "value": (i.get_attribute("value") or "")[:60],
+                        "aria": i.get_attribute("aria-label") or "",
+                    })
+                except Exception:
+                    pass
+            info["inputs"] = inputs[:25]
+
+            # 日曆彈窗如果開著，記下它是不是區間模式
+            popups = self.driver.find_elements(By.CSS_SELECTOR, ".q-date")
+            if popups:
+                cls = popups[0].get_attribute("class") or ""
+                info["date_popup"] = {
+                    "class": cls[:200],
+                    "range_mode": "range" in cls,
+                    "text": popups[0].text.replace("\n", " ")[:200],
+                }
+
             info["body_text"] = self.driver.find_element(By.TAG_NAME, "body").text[:2000]
             info["screenshot"] = self.driver.get_screenshot_as_base64()
         except Exception as e:
@@ -310,19 +364,36 @@ class LoadingListCrawler:
             raise LoginError("登入後仍讀不到清單頁，請確認帳號權限與網路")
         self.ensure_chinese_ui()
 
+    def ui_is_chinese(self) -> bool:
+        """判斷目前介面是不是中文。
+
+        不能用「有沒有『出庫日期』欄位」來判斷 —— 那是裝載表清單頁專屬的欄位，
+        在銷售報表頁上根本不存在，會讓那一頁永遠被判定成英文。改用整頁的中文字
+        數量：英文介面下畫面上只剩使用者名字之類的零星中文（實測約 10 個字），
+        中文介面則會有大量欄位標題與按鈕文字。
+        """
+        try:
+            text = self.driver.find_element(By.TAG_NAME, "body").text
+        except Exception:
+            return True  # 讀不到就別亂動，維持現狀
+        if len(text.strip()) < 20:
+            # 幾乎空白＝頁面還沒渲染完，不是「英文」。這時去點語言鈕只會
+            # 亂按一通，還會留下沒有意義的出錯現場。
+            return True
+        return sum(1 for ch in text if "一" <= ch <= "鿿") >= CJK_THRESHOLD
+
     def ensure_chinese_ui(self) -> bool:
         """把介面切成中文。
 
         容器裡每個 session 都是全新的瀏覽器 profile，這個站會回到預設的英文
         介面（本機之所以一直是中文，是因為 chrome_profile 記住了偏好）。
-        英文介面下「出庫日期」變成「Outbound Date」、日期格式變成 MM/DD/YYYY、
-        日曆月份變成 January —— 與其把每個選擇器都做成雙語，不如先把語言切回來，
-        讓雲端跟本機看到同一個畫面。
+        英文介面下欄位標題、日期格式、日曆月份全都不一樣 —— 與其把每個選擇器
+        都做成雙語，不如先把語言切回來，讓雲端跟本機看到同一個畫面。
 
         切成功回 True。切不過去回 False，此時雙語選擇器會接手。
         """
-        if self.driver.find_elements(By.XPATH, DATE_FIELD_ZH_XPATH):
-            return True  # 已經是中文
+        if self.ui_is_chinese():
+            return True
 
         for btn in self.driver.find_elements(By.XPATH, LANG_BTN_XPATH):
             try:
@@ -338,7 +409,7 @@ class LoadingListCrawler:
                         time.sleep(1.5)
                         break
 
-                if self.driver.find_elements(By.XPATH, DATE_FIELD_ZH_XPATH):
+                if self.ui_is_chinese():
                     self.log("　已把介面語言切成中文")
                     return True
             except Exception:

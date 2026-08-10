@@ -108,18 +108,105 @@ class SalesReportCrawler(LoadingListCrawler):
             return False
 
     def set_range(self, date_from: str, date_to: str) -> bool:
-        """設定起迄日期。兩個都設成功才回 True。"""
+        """設定起迄日期。
+
+        兩種可能的介面都試：
+        - 兩個獨立的日期欄位（起、迄各一個）
+        - 一個欄位配 Quasar 的區間日曆（在同一個日曆裡點起、再點迄）
+        """
         fields = self._visible(DATE_FIELDS_XPATH)
-        if len(fields) < 2:
-            self.log(f"　⚠ 頁面上只找到 {len(fields)} 個日期欄位，需要 2 個（起、迄）")
-            self.capture(f"日期欄位只有 {len(fields)} 個")
+        self.log(f"　頁面上有 {len(fields)} 個日期欄位")
+
+        if len(fields) >= 2:
+            ok_from = self.set_date_field(fields[0], date_from, label="起始日期")
+            # 每次重抓：設完第一個之後 Quasar 常會重繪，舊的參照會 stale
+            fields = self._visible(DATE_FIELDS_XPATH)
+            ok_to = len(fields) >= 2 and self.set_date_field(
+                fields[1], date_to, label="結束日期"
+            )
+            return ok_from and ok_to
+
+        if len(fields) == 1:
+            self.log("　只有一個日期欄位，當成區間選擇器操作")
+            return self.set_date_range_in_field(fields[0], date_from, date_to)
+
+        self.log("　⚠ 頁面上找不到任何日期欄位")
+        self.capture("找不到日期欄位")
+        return False
+
+    def set_date_range_in_field(self, field_el, date_from: str, date_to: str) -> bool:
+        """在單一欄位的日曆裡選一段區間：先點起始日，再點結束日。
+
+        Quasar 的 q-date 開 range 模式時就是這個操作方式，欄位最後會顯示成
+        「2026/08/01 - 2026/08/10」之類的字串。
+        """
+        try:
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center'});", field_el
+            )
+            field_el.find_element(By.CSS_SELECTOR, "i.ti-calendar").click()
+            WebDriverWait(self.driver, 10).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".q-date"))
+            )
+        except Exception:
+            self.log("　⚠ 打不開日期區間的日曆")
+            self.capture("打不開區間日曆")
             return False
 
-        ok_from = self.set_date_field(fields[0], date_from, label="起始日期")
-        # 每次重抓：設完第一個之後 Quasar 常會重繪，舊的參照會 stale
-        fields = self._visible(DATE_FIELDS_XPATH)
-        ok_to = len(fields) >= 2 and self.set_date_field(fields[1], date_to, label="結束日期")
-        return ok_from and ok_to
+        self.capture("區間日曆已開啟")
+
+        for label, target in (("起始日", date_from), ("結束日", date_to)):
+            if not self._click_day_in_popup(target, label):
+                return False
+            time.sleep(0.8)
+
+        # 關掉日曆，讓欄位把選好的區間寫回去
+        try:
+            self.driver.find_element(By.CSS_SELECTOR, "div.text-subtitle1").click()
+        except Exception:
+            try:
+                self.driver.find_element(By.TAG_NAME, "body").click()
+            except Exception:
+                pass
+        time.sleep(1.2)
+
+        shown = ""
+        try:
+            shown = field_el.find_element(
+                By.CSS_SELECTOR, "div.q-field__native"
+            ).text.strip()
+        except Exception:
+            pass
+        self.log(f"　日期欄位現在顯示：{shown or '(讀不到)'}")
+        self.capture("設定區間之後")
+        return True
+
+    def _click_day_in_popup(self, target: str, label: str) -> bool:
+        """在目前開著的日曆裡，導覽到 target 的年月並點下那一天。"""
+        y, m, d = (int(x) for x in target.split("-"))
+        try:
+            popup = self.driver.find_element(By.CSS_SELECTOR, ".q-date")
+            cur_y, cur_m = self._popup_year_month(popup)
+            delta = (y - cur_y) * 12 + (m - cur_m)
+            for _ in range(abs(delta)):
+                arrows = popup.find_elements(By.CSS_SELECTOR, ".q-date__arrow button")
+                (arrows[1] if delta > 0 else arrows[0]).click()
+                time.sleep(0.35)
+
+            for btn in popup.find_elements(
+                By.CSS_SELECTOR, ".q-date__calendar-item--in button"
+            ):
+                if btn.text.strip() == str(d):
+                    self.driver.execute_script("arguments[0].click();", btn)
+                    self.log(f"　已點選{label} {target}")
+                    return True
+            self.log(f"　⚠ 日曆裡找不到{label}的 {d} 號")
+            self.capture(f"日曆裡找不到 {label}")
+            return False
+        except Exception as e:
+            self.log(f"　⚠ 選{label}時出錯（{type(e).__name__}）")
+            self.capture(f"選 {label} 出錯")
+            return False
 
     def click_search(self) -> None:
         """有查詢鈕就按一下；沒有就算了（有些報表選完日期會自己查）。"""

@@ -40,6 +40,41 @@
         <p class="err">一個可見按鈕都沒有</p>
       {% endif %}
 
+      {% if c.fields %}
+        <h3>表單欄位（寫選擇器要看的就是這個）</h3>
+        <table class="kv">
+          <tr><th>標題</th><th>目前顯示</th><th>日曆</th></tr>
+          {% for f in c.fields %}
+            <tr>
+              <td>{{ f.label or '(無標題)' }}</td>
+              <td>{{ f.value or '(空)' }}</td>
+              <td class="{{ 'good' if f.calendar else '' }}">{{ '有' if f.calendar else '—' }}</td>
+            </tr>
+          {% endfor %}
+        </table>
+      {% endif %}
+
+      {% if c.inputs %}
+        <h3>input 元素（placeholder 會透露日期格式）</h3>
+        <table class="kv">
+          <tr><th>type</th><th>placeholder</th><th>value</th></tr>
+          {% for i in c.inputs %}
+            <tr><td>{{ i.type }}</td><td>{{ i.placeholder or '—' }}</td><td>{{ i.value or '—' }}</td></tr>
+          {% endfor %}
+        </table>
+      {% endif %}
+
+      {% if c.date_popup %}
+        <h3>日曆彈窗</h3>
+        <table class="kv">
+          <tr><th>是否區間模式</th>
+              <td class="{{ 'good' if c.date_popup.range_mode else 'bad' }}">
+                {{ '是（一個欄位選一段）' if c.date_popup.range_mode else '否（單日）' }}</td></tr>
+          <tr><th>class</th><td>{{ c.date_popup.class }}</td></tr>
+          <tr><th>內容</th><td>{{ c.date_popup.text }}</td></tr>
+        </table>
+      {% endif %}
+
       <h3>畫面截圖</h3>
       {% if c.screenshot %}
         <a href="data:image/png;base64,{{ c.screenshot }}" target="_blank">
