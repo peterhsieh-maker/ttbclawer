@@ -154,13 +154,21 @@ class SalesReportCrawler(LoadingListCrawler):
         if start_el is None:
             return False
 
-        if not self.set_date_field(start_el, date_from, label="訂單確認日期起"):
+        # 把 xpath 一併交給 set_date_field：選完起始日之後整張表單會重繪，
+        # 元素參照必定 stale，有 xpath 才能每次重新定位。
+        if not self.set_date_field(
+            start_el, date_from, label="訂單確認日期起",
+            field_xpath=_date_field_xpath("起"),
+        ):
             return False
-        # 設完第一個之後 Quasar 常會重繪，舊的參照會 stale，所以重抓一次
+
         _, end_el = self.find_range_fields()
         if end_el is None:
             return False
-        return self.set_date_field(end_el, date_to, label="訂單確認日期迄")
+        return self.set_date_field(
+            end_el, date_to, label="訂單確認日期迄",
+            field_xpath=_date_field_xpath("迄"),
+        )
 
     def click_download(self) -> bool:
         """按下載並等檔案落地。

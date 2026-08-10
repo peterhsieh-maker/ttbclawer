@@ -25,6 +25,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     ElementNotInteractableException,
+    StaleElementReferenceException,
     TimeoutException,
 )
 
@@ -497,15 +498,49 @@ class LoadingListCrawler:
         field_el = self.driver.find_element(By.XPATH, DATE_FIELD_XPATH)
         return field_el.find_element(By.CSS_SELECTOR, "div.q-field__native").text.strip()
 
-    def _popup_year_month(self, popup) -> tuple[int, int]:
+    def visible_date_popup(self):
+        """目前畫面上那顆日曆彈窗；沒有回 None。
+
+        一律重抓、不留參照：Quasar 選完日期會重繪，舊參照必定 stale。
+        """
+        for p in self.driver.find_elements(By.CSS_SELECTOR, ".q-date"):
+            try:
+                if p.is_displayed():
+                    return p
+            except Exception:
+                continue
+        return None
+
+    def wait_date_popup_closed(self, timeout: int = 8) -> None:
+        """等日曆彈窗收乾淨再進行下一步。
+
+        設完第一個日期馬上開第二個時，上一顆彈窗還在做退場動畫，這時抓到的
+        .q-date 是那顆正在被移除的，接下來每個操作都會 StaleElementReference。
+        """
+        try:
+            WebDriverWait(self.driver, timeout).until(
+                lambda _: self.visible_date_popup() is None
+            )
+        except TimeoutException:
+            pass
+
+    def _popup_year_month(self, popup=None) -> tuple[int, int]:
         """讀日曆彈窗導覽列目前顯示的 (年, 月)；沒渲染好會輪詢等。"""
         for _ in range(20):  # 最多等約 4 秒
-            labels = [
-                e.text.strip()
-                for e in popup.find_elements(
-                    By.CSS_SELECTOR, ".q-date__navigation button span.block"
-                )
-            ]
+            fresh = self.visible_date_popup()
+            if fresh is None:
+                time.sleep(0.2)
+                continue
+            try:
+                labels = [
+                    e.text.strip()
+                    for e in fresh.find_elements(
+                        By.CSS_SELECTOR, ".q-date__navigation button span.block"
+                    )
+                ]
+            except StaleElementReferenceException:
+                time.sleep(0.2)
+                continue
             month = next((MONTHS[t] for t in labels if t in MONTHS), None)
             year = next((int(t) for t in labels if t.isdigit() and len(t) == 4), None)
             if year is not None and month is not None:
@@ -538,18 +573,67 @@ class LoadingListCrawler:
         time.sleep(1.2)  # 等表格依新篩選重整
         return True
 
-    def set_date_field(self, field_el, target: str, label: str = "日期") -> bool:
+    def _pick_day_in_open_popup(self, y: int, m: int, d: int, label: str) -> bool:
+        """在已經開著的日曆裡導覽到 y/m 並點下 d 號。
+
+        每一步都重抓 popup：Quasar 的日曆換月會重繪，抓著同一個參照走完全程
+        必定 StaleElementReference。
+        """
+        cur_y, cur_m = self._popup_year_month()
+        delta = (y - cur_y) * 12 + (m - cur_m)
+        for _ in range(abs(delta)):
+            popup = self.visible_date_popup()
+            if popup is None:
+                raise StaleElementReferenceException("換月途中日曆消失了")
+            # arrows 順序固定：[上個月, 下個月, 去年, 明年]
+            arrows = popup.find_elements(By.CSS_SELECTOR, ".q-date__arrow button")
+            (arrows[1] if delta > 0 else arrows[0]).click()
+            time.sleep(0.35)
+
+        popup = self.visible_date_popup()
+        if popup is None:
+            raise StaleElementReferenceException("要選日期時日曆消失了")
+
+        # 只點本月的格子（--in）；--fill 是上/下個月補白，不能點
+        for btn in popup.find_elements(
+            By.CSS_SELECTOR, ".q-date__calendar-item--in button"
+        ):
+            if btn.text.strip() == str(d):
+                self.driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center'});", btn
+                )
+                self.driver.execute_script("arguments[0].click();", btn)
+                return True
+
+        self.log(f"　⚠ 「{label}」的日曆裡找不到 {d} 號")
+        self.capture(f"{label} 日曆找不到 {d} 號")
+        return False
+
+    def set_date_field(
+        self, field_el, target: str, label: str = "日期", field_xpath: str | None = None
+    ) -> bool:
         """把任一個 Quasar 日期欄位設成 target（YYYY-MM-DD）。成功回 True。
 
-        從 apply_date_filter 抽出來的：銷售詳情報表要設「起」「迄」兩個欄位，
-        用的是同一套 q-date 彈窗，邏輯一模一樣，只差在操作哪一個欄位。
+        銷售詳情報表要連設「起」「迄」兩個欄位，而 Quasar 選完第一個日期會重繪
+        整張表單、彈窗也還在做退場動畫，所以這裡不留任何元素參照：給了
+        field_xpath 就每次重新定位，並在開新日曆前先等舊的收乾淨。
         """
         want = datetime.strptime(target, "%Y-%m-%d").date()
         y, m, d = (int(x) for x in target.split("-"))
 
+        def field():
+            if field_xpath:
+                for e in self.driver.find_elements(By.XPATH, field_xpath):
+                    try:
+                        if e.is_displayed():
+                            return e
+                    except Exception:
+                        continue
+            return field_el
+
         def shown() -> str:
             try:
-                return field_el.find_element(
+                return field().find_element(
                     By.CSS_SELECTOR, "div.q-field__native"
                 ).text.strip()
             except Exception:
@@ -558,46 +642,46 @@ class LoadingListCrawler:
         if parse_display_date(shown()) == want:
             return True  # 已經是目標日期，不用再點
 
-        try:
-            self.driver.execute_script(
-                "arguments[0].scrollIntoView({block:'center'});", field_el
-            )
-            field_el.find_element(By.CSS_SELECTOR, "i.ti-calendar").click()
-            popup = WebDriverWait(self.driver, 10).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, ".q-date"))
-            )
-        except Exception:
-            self.log(f"　⚠ 打不開「{label}」的日曆")
-            self.capture(f"打不開 {label} 日曆")
-            return False
-
-        try:
-            # 用「月份」左右箭頭移到目標年月（跨年也行）
-            cur_y, cur_m = self._popup_year_month(popup)
-            delta = (y - cur_y) * 12 + (m - cur_m)
-            for _ in range(abs(delta)):
-                # arrows 順序固定：[上個月, 下個月, 去年, 明年]，每次重抓避免動畫 stale
-                arrows = popup.find_elements(By.CSS_SELECTOR, ".q-date__arrow button")
-                (arrows[1] if delta > 0 else arrows[0]).click()
-                time.sleep(0.35)
-
-            # 點目標「日」：只點本月的格子（--in）；--fill 是上/下個月補白，不能點
-            clicked = False
-            for btn in popup.find_elements(
-                By.CSS_SELECTOR, ".q-date__calendar-item--in button"
-            ):
-                if btn.text.strip() == str(d):
-                    self.driver.execute_script(
-                        "arguments[0].scrollIntoView({block:'center'});", btn
-                    )
-                    btn.click()
-                    clicked = True
-                    break
-            if not clicked:
-                self.log(f"　⚠ 「{label}」的日曆裡找不到 {d} 號")
+        picked = False
+        for attempt in (1, 2):
+            # 上一個欄位的日曆可能還在退場，這時開新的會抓到那顆將死的
+            self.wait_date_popup_closed()
+            try:
+                el = field()
+                self.driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center'});", el
+                )
+                el.find_element(By.CSS_SELECTOR, "i.ti-calendar").click()
+                WebDriverWait(self.driver, 10).until(
+                    lambda _: self.visible_date_popup() is not None
+                )
+            except Exception:
+                if attempt == 1:
+                    time.sleep(0.8)
+                    continue
+                self.log(f"　⚠ 打不開「{label}」的日曆")
+                self.capture(f"打不開 {label} 日曆")
                 return False
-        except Exception as e:
-            self.log(f"　⚠ 操作「{label}」日曆時出錯（{type(e).__name__}）")
+
+            try:
+                if not self._pick_day_in_open_popup(y, m, d, label):
+                    return False
+                picked = True
+                break
+            except StaleElementReferenceException:
+                if attempt == 1:
+                    self.log(f"　（「{label}」的日曆重繪了，重試一次）")
+                    time.sleep(1)
+                    continue
+                self.log(f"　⚠ 「{label}」的日曆一直在重繪，放棄")
+                self.capture(f"{label} 日曆重繪")
+                return False
+            except Exception as e:
+                self.log(f"　⚠ 操作「{label}」日曆時出錯（{type(e).__name__}）")
+                self.capture(f"操作 {label} 日曆出錯")
+                return False
+
+        if not picked:
             return False
 
         # 點頁面標題（無副作用）把日曆關掉，再等欄位確實更新成目標日期
@@ -608,8 +692,10 @@ class LoadingListCrawler:
         try:
             WebDriverWait(self.driver, 10).until(lambda _: parse_display_date(shown()) == want)
         except TimeoutException:
-            self.log(f"　⚠ 已點日期但「{label}」欄位沒更新")
+            self.log(f"　⚠ 已點日期但「{label}」欄位沒更新（目前顯示：{shown() or '空白'}）")
+            self.capture(f"{label} 欄位沒更新")
             return False
+        self.wait_date_popup_closed()  # 讓下一個欄位有乾淨的起點
         return True
 
     # ---------- 下載 ----------
