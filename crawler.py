@@ -458,9 +458,36 @@ class LoadingListCrawler:
             self.capture("讀不到出庫日期欄位")
             return False
 
-        y, m, d = (int(x) for x in target.split("-"))
         try:
             field_el = self.driver.find_element(By.XPATH, DATE_FIELD_XPATH)
+        except Exception:
+            return False
+        if not self.set_date_field(field_el, target, label="出庫日期"):
+            return False
+        time.sleep(1.2)  # 等表格依新篩選重整
+        return True
+
+    def set_date_field(self, field_el, target: str, label: str = "日期") -> bool:
+        """把任一個 Quasar 日期欄位設成 target（YYYY-MM-DD）。成功回 True。
+
+        從 apply_date_filter 抽出來的：銷售詳情報表要設「起」「迄」兩個欄位，
+        用的是同一套 q-date 彈窗，邏輯一模一樣，只差在操作哪一個欄位。
+        """
+        want = datetime.strptime(target, "%Y-%m-%d").date()
+        y, m, d = (int(x) for x in target.split("-"))
+
+        def shown() -> str:
+            try:
+                return field_el.find_element(
+                    By.CSS_SELECTOR, "div.q-field__native"
+                ).text.strip()
+            except Exception:
+                return ""
+
+        if parse_display_date(shown()) == want:
+            return True  # 已經是目標日期，不用再點
+
+        try:
             self.driver.execute_script(
                 "arguments[0].scrollIntoView({block:'center'});", field_el
             )
@@ -469,7 +496,8 @@ class LoadingListCrawler:
                 EC.presence_of_element_located((By.CSS_SELECTOR, ".q-date"))
             )
         except Exception:
-            self.log("　⚠ 打不開出庫日期日曆，改用逐頁掃描")
+            self.log(f"　⚠ 打不開「{label}」的日曆")
+            self.capture(f"打不開 {label} 日曆")
             return False
 
         try:
@@ -495,10 +523,10 @@ class LoadingListCrawler:
                     clicked = True
                     break
             if not clicked:
-                self.log(f"　⚠ 日曆裡找不到 {d} 號，改用逐頁掃描")
+                self.log(f"　⚠ 「{label}」的日曆裡找不到 {d} 號")
                 return False
         except Exception as e:
-            self.log(f"　⚠ 操作日期日曆時出錯（{e}），改用逐頁掃描")
+            self.log(f"　⚠ 操作「{label}」日曆時出錯（{type(e).__name__}）")
             return False
 
         # 點頁面標題（無副作用）把日曆關掉，再等欄位確實更新成目標日期
@@ -507,13 +535,10 @@ class LoadingListCrawler:
         except Exception:
             pass
         try:
-            WebDriverWait(self.driver, 10).until(
-                lambda _: parse_display_date(self.date_field_text()) == want
-            )
+            WebDriverWait(self.driver, 10).until(lambda _: parse_display_date(shown()) == want)
         except TimeoutException:
-            self.log("　⚠ 已點日期但欄位沒更新，改用逐頁掃描")
+            self.log(f"　⚠ 已點日期但「{label}」欄位沒更新")
             return False
-        time.sleep(1.2)  # 等表格依新篩選重整
         return True
 
     # ---------- 下載 ----------

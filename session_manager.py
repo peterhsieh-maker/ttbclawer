@@ -12,6 +12,7 @@
 
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import Optional
 
 import browser
 from crawler import LoadingListCrawler, RunResult
+from sales import SalesReportCrawler
 
 
 class State(str, Enum):
@@ -48,10 +50,14 @@ class Session:
 
     driver: object = None
     profile_dir: Optional[Path] = None
+    profile_key: Optional[str] = None   # 有值＝用的是該帳號的持久 profile
     work_dir: Optional[Path] = None
     crawler: Optional[LoadingListCrawler] = None
 
-    target_date: str = ""
+    job_type: str = "loading"   # loading（裝載表）或 sales（銷售詳情報表）
+    target_date: str = ""       # 裝載表用
+    date_from: str = ""         # 銷售報表用
+    date_to: str = ""
     logs: list[str] = field(default_factory=list)
     result: Optional[RunResult] = None
     zip_path: Optional[Path] = None
@@ -87,8 +93,26 @@ class Session:
                 "downloaded": res.downloaded if res else 0,
                 "failed": list(res.failed) if res else [],
                 "has_zip": self.zip_path is not None and self.zip_path.exists(),
+                "file_count": self._file_count(),
                 "captures": len(self.crawler.captures) if self.crawler else 0,
             }
+
+    def _file_count(self) -> int:
+        """已下載幾個檔案。
+
+        snapshot() 每兩秒被輪詢一次，這裡拋出例外會讓整個進度頁掛掉，
+        所以任何意外都吞掉回 0 —— 少顯示一個數字，比讓使用者看到 500 好。
+        """
+        download_dir = getattr(self.crawler, "download_dir", None)
+        if download_dir is None:
+            return 0
+        try:
+            return sum(
+                1 for f in download_dir.iterdir()
+                if f.is_file() and not f.name.endswith(".crdownload")
+            )
+        except Exception:
+            return 0
 
     def should_stop(self) -> bool:
         return self._stop
@@ -107,8 +131,12 @@ class SessionManager:
 
     # ---------- 建立與取得 ----------
 
-    def create(self) -> Session:
-        """開一個新 session 並啟動瀏覽器。超過同時上限會丟 RuntimeError。"""
+    def create(self, username: str, job_type: str = "loading") -> Session:
+        """開一個新 session 並啟動瀏覽器。超過同時上限會丟 RuntimeError。
+
+        瀏覽器用的是這個帳號專屬的持久 profile，這樣 ISM 的「記住這台裝置」
+        才留得住，同一個人短時間內再登入就不必重新輸入驗證碼。
+        """
         with self._lock:
             if len(self._sessions) >= self.max_sessions:
                 raise RuntimeError(
@@ -120,15 +148,19 @@ class SessionManager:
             self._sessions[sid] = session  # 先占位，避免同時湧入時超額
 
         try:
-            session.profile_dir = browser.create_profile_dir()
-            session.work_dir = session.profile_dir.parent / f"work_{sid[:12]}"
-            download_dir = session.work_dir / "pdf"
+            session.profile_dir, session.profile_key = browser.acquire_user_profile(
+                username
+            )
+            session.work_dir = Path(tempfile.gettempdir()) / f"ism_work_{sid[:12]}"
+            download_dir = session.work_dir / "files"
             download_dir.mkdir(parents=True, exist_ok=True)
 
+            session.job_type = job_type
             session.driver = browser.create_driver(session.profile_dir, download_dir)
-            session.crawler = LoadingListCrawler(
-                session.driver, download_dir, session.log
-            )
+            # 一開始就建對型別。SalesReportCrawler 繼承了登入流程，所以登入
+            # 之後不必換物件 —— 換掉的話 captures 也會跟著換，出錯現場就斷了。
+            cls = SalesReportCrawler if job_type == "sales" else LoadingListCrawler
+            session.crawler = cls(session.driver, download_dir, session.log)
         except Exception:
             self.destroy(sid)
             raise
@@ -153,10 +185,13 @@ class SessionManager:
             return
 
         session._stop = True
+        # 持久 profile 不能刪 —— 那個資料夾就是「記住這台裝置」的憑據
+        keep = session.profile_key is not None
         if session.driver is not None:
-            browser.quit_driver(session.driver, session.profile_dir)
-        elif session.profile_dir is not None:
+            browser.quit_driver(session.driver, session.profile_dir, delete=not keep)
+        elif session.profile_dir is not None and not keep:
             shutil.rmtree(session.profile_dir, ignore_errors=True)
+        browser.release_user_profile(session.profile_key)
         if session.work_dir is not None:
             shutil.rmtree(session.work_dir, ignore_errors=True)
 

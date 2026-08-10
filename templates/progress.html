@@ -17,7 +17,11 @@
   <pre id="log" class="log">連線中 ...</pre>
 
   <form id="download-form" action="{{ url_for('download') }}" method="get" hidden>
-    <button type="submit">下載 zip</button>
+    <button type="submit" id="download-btn">下載</button>
+  </form>
+
+  <form id="files-form" action="{{ url_for('files') }}" method="get" hidden>
+    <button type="submit" class="ghost">逐一下載（不想解壓縮的話用這個）</button>
   </form>
 
   <form id="debug-form" action="{{ url_for('debug') }}" method="get" hidden>
@@ -141,11 +145,16 @@
       summaryEl.textContent =
         `${targetDate}：找到 ${data.found} 筆，成功下載 ${data.downloaded} 筆。${failedNote}`;
       summaryEl.hidden = false;
-      if (data.has_zip) {
-        subtitleEl.textContent = '按下面的按鈕把 zip 存到電腦裡。';
+      if (data.file_count > 0) {
         downloadForm.hidden = false;
+        document.getElementById('download-btn').textContent =
+          data.has_zip ? `下載 zip（${data.file_count} 個檔案）` : '下載檔案';
+        subtitleEl.textContent = data.has_zip
+          ? '按下面的按鈕把 zip 存到電腦裡，或逐一下載。'
+          : '按下面的按鈕把檔案存到電腦裡。';
+        if (data.file_count > 1) document.getElementById('files-form').hidden = false;
       } else {
-        subtitleEl.textContent = '這一天沒有可下載的裝載表。';
+        subtitleEl.textContent = '沒有找到可下載的資料。';
       }
       finishBtn.textContent = '結束並回首頁';
     } else if (data.state === 'error') {

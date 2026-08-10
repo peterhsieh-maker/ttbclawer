@@ -39,6 +39,7 @@ from flask import (
 
 import browser
 from crawler import LIST_URL, LoginError, MfaRejected
+from sales import default_range as sales_default_range
 from session_manager import SessionManager, State
 
 app = Flask(__name__)
@@ -83,31 +84,56 @@ def valid_date(s: str) -> str | None:
 @app.route("/")
 def index():
     drop_session()  # 回首頁就當作重新開始，順手把上一輪的瀏覽器收掉
-    return render_template("index.html", today=date.today().isoformat())
+    today = date.today()
+    month_start, month_end = sales_default_range(today)
+    return render_template(
+        "index.html",
+        today=today.isoformat(),
+        month_start=month_start,
+        month_end=month_end,
+    )
 
 
 @app.route("/login", methods=["POST"])
 def login():
     username = (request.form.get("username") or "").strip()
     password = request.form.get("password") or ""
-    target_date = valid_date(request.form.get("target_date", ""))
+    job_type = request.form.get("job_type") or "loading"
+    if job_type not in ("loading", "sales"):
+        job_type = "loading"
 
     if not username or not password:
         flash("請填寫帳號與密碼")
         return redirect(url_for("index"))
-    if target_date is None:
-        flash("日期格式不正確，請用 YYYY-MM-DD")
-        return redirect(url_for("index"))
+
+    if job_type == "sales":
+        date_from = valid_date(request.form.get("date_from", ""))
+        date_to = valid_date(request.form.get("date_to", ""))
+        if date_from is None or date_to is None:
+            flash("日期格式不正確，請用 YYYY-MM-DD")
+            return redirect(url_for("index"))
+        if date_from > date_to:
+            flash("起始日期不能晚於結束日期")
+            return redirect(url_for("index"))
+        target_date = None
+    else:
+        target_date = valid_date(request.form.get("target_date", ""))
+        if target_date is None:
+            flash("日期格式不正確，請用 YYYY-MM-DD")
+            return redirect(url_for("index"))
+        date_from = date_to = ""
 
     drop_session()
     try:
-        sess = manager.create()
+        sess = manager.create(username, job_type)
     except RuntimeError as e:
         flash(str(e))
         return redirect(url_for("index"))
 
     session["sid"] = sess.sid
-    sess.target_date = target_date
+    sess.job_type = job_type
+    sess.target_date = target_date or f"{date_from} ~ {date_to}"
+    sess.date_from, sess.date_to = date_from, date_to
     sess.state = State.LOGGING_IN
 
     # 登入要開瀏覽器、連 ISM、送出帳密，二三十秒跑不完。這段一定要在背景做：
@@ -126,7 +152,12 @@ def _do_login(sess, username: str, password: str) -> None:
     """
     try:
         sess.log("正在開啟瀏覽器並連線到 ISM ...")
-        sess.crawler.open_list_page()
+        # profile 改成每個帳號持久保存後，登入狀態常常還在。這裡若不先判斷就
+        # 直接送帳密，會在沒有密碼欄位的清單頁上白等 20 秒再報錯。
+        if sess.crawler.open_list_page():
+            sess.log("登入狀態仍有效，不需要重新登入")
+            start_job(sess)
+            return
         sess.log("已連上 ISM，正在送出帳號密碼 ...")
         needs_mfa = sess.crawler.submit_credentials(username, password)
     except LoginError as e:
@@ -232,20 +263,81 @@ def api_status():
     return jsonify(sess.snapshot())
 
 
+def _archive_name(sess) -> str:
+    if sess.job_type == "sales":
+        return f"{sess.date_from}_{sess.date_to}銷售詳情報表"
+    return f"{sess.target_date}裝載表"
+
+
+def _result_files(sess) -> list[Path]:
+    """這次任務下載到的檔案（依檔名排序）。"""
+    if sess.crawler is None:
+        return []
+    try:
+        return sorted(
+            f for f in sess.crawler.download_dir.iterdir()
+            if f.is_file() and not f.name.endswith(".crdownload")
+        )
+    except OSError:
+        return []
+
+
 @app.route("/download")
 def download():
+    """下載打包好的 zip；只有一個檔案時直接給那個檔案。"""
     sess = current_session()
     if sess is None:
         flash("連線已逾時，請重新開始")
         return redirect(url_for("index"))
-    if sess.state is not State.DONE or not sess.zip_path or not sess.zip_path.exists():
+    if sess.state is not State.DONE:
         abort(404)
-    return send_file(
-        sess.zip_path,
-        as_attachment=True,
-        download_name=f"{sess.target_date}裝載表.zip",
-        mimetype="application/zip",
+
+    if sess.zip_path and sess.zip_path.exists():
+        return send_file(
+            sess.zip_path,
+            as_attachment=True,
+            download_name=f"{_archive_name(sess)}.zip",
+            mimetype="application/zip",
+        )
+
+    files = _result_files(sess)
+    if len(files) == 1:
+        return send_file(files[0], as_attachment=True, download_name=files[0].name)
+    abort(404)
+
+
+@app.route("/files")
+def files():
+    """檔案清單，可以一個一個點開下載。
+
+    使用者想要的是「直接給我一個資料夾」，但 HTTP 沒有辦法傳資料夾 ——
+    一個回應就是一個檔案。這頁是最接近的替代：不想解壓縮的人可以逐一下載。
+    """
+    sess = current_session()
+    if sess is None:
+        flash("連線已逾時，請重新開始")
+        return redirect(url_for("index"))
+    listing = [{"name": f.name, "kb": max(1, f.stat().st_size // 1024)}
+               for f in _result_files(sess)]
+    return render_template(
+        "files.html", files=listing, title=_archive_name(sess),
+        has_zip=bool(sess.zip_path and sess.zip_path.exists()),
     )
+
+
+@app.route("/file/<path:name>")
+def single_file(name: str):
+    """下載清單裡的某一個檔案。"""
+    sess = current_session()
+    if sess is None:
+        abort(410)
+
+    target = (sess.crawler.download_dir / name).resolve()
+    # 檔名是使用者可控的路徑片段，必須確認解析後仍落在下載夾內，
+    # 否則 ../.. 就能把伺服器上任何檔案讀走
+    if sess.crawler.download_dir.resolve() not in target.parents or not target.is_file():
+        abort(404)
+    return send_file(target, as_attachment=True, download_name=target.name)
 
 
 @app.route("/debug")
@@ -374,22 +466,34 @@ def start_job(sess) -> None:
 
 def _run_job(sess) -> None:
     try:
-        sess.crawler.ensure_list_page()
-        result = sess.crawler.run(sess.target_date, should_stop=sess.should_stop)
+        if sess.job_type == "sales":
+            result = sess.crawler.run(
+                sess.date_from, sess.date_to, should_stop=sess.should_stop
+            )
+        else:
+            sess.crawler.ensure_list_page()
+            result = sess.crawler.run(sess.target_date, should_stop=sess.should_stop)
         sess.result = result
 
         if sess.should_stop():
             return  # 已經被回收了，不用再打包
 
-        if result.downloaded > 0:
-            base = sess.work_dir / f"{sess.target_date}裝載表"
+        files = sorted(
+            f for f in sess.crawler.download_dir.iterdir()
+            if f.is_file() and not f.name.endswith(".crdownload")
+        )
+        # 只有一個檔案時不打包 —— 為了一個檔案還要解壓縮很沒道理
+        if len(files) > 1:
+            base = sess.work_dir / _archive_name(sess)
             archive = shutil.make_archive(
                 str(base), "zip", root_dir=str(sess.crawler.download_dir)
             )
             sess.zip_path = Path(archive)
-            sess.log(f"已打包 {result.downloaded} 個檔案，可以下載了")
+            sess.log(f"已打包 {len(files)} 個檔案，可以下載了")
+        elif files:
+            sess.log("完成，可以下載了")
         else:
-            sess.log(f"{sess.target_date} 沒有找到任何裝載表")
+            sess.log(f"{sess.target_date} 沒有找到任何資料")
 
         sess.state = State.DONE
     except Exception as e:

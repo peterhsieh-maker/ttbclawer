@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}檔案清單{% endblock %}
+{% block body %}
+<div class="card">
+  <h1>檔案清單</h1>
+  <p class="sub">{{ title }}　共 {{ files|length }} 個檔案</p>
+
+  {% if files %}
+    <ul class="filelist">
+      {% for f in files %}
+        <li>
+          <a href="{{ url_for('single_file', name=f.name) }}">{{ f.name }}</a>
+          <span class="size">{{ f.kb }} KB</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p>沒有檔案。</p>
+  {% endif %}
+
+  {% if has_zip %}
+    <form action="{{ url_for('download') }}" method="get">
+      <button type="submit">一次下載全部（zip）</button>
+    </form>
+  {% endif %}
+
+  <form action="{{ url_for('progress') }}" method="get">
+    <button type="submit" class="ghost">回進度頁</button>
+  </form>
+</div>
+
+<style>
+  .filelist { margin: 0; padding: 0; list-style: none; }
+  .filelist li {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 9px 2px; border-bottom: 1px solid var(--line); font-size: 14px;
+  }
+  .filelist a { color: var(--brand); word-break: break-all; }
+  .size { color: var(--muted); font-size: 12px; white-space: nowrap; }
+</style>
+{% endblock %}

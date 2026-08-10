@@ -9,9 +9,11 @@
   常常不生效，Browser.setDownloadBehavior 才可靠。
 """
 
+import hashlib
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 
 from selenium import webdriver
@@ -25,9 +27,63 @@ CHROME_BIN = os.environ.get("CHROME_BIN")
 CHROMEDRIVER_PATH = os.environ.get("CHROMEDRIVER_PATH")
 
 
-def create_profile_dir() -> Path:
-    """開一個這次 session 專用的瀏覽器資料夾（呼叫端負責用完刪掉）。"""
+# 每個帳號一個固定的瀏覽器資料夾。ISM 的「記住這台裝置」是存在 profile 裡的
+# cookie／localStorage，每次都用全新的暫存 profile 就等於每次都是新裝置，
+# 所以才會每次登入都要重新輸入郵件驗證碼。
+#
+# 預設放在系統暫存區：容器重新部署就沒了（那次要重驗一次），可以接受。
+# 想跨部署保留的話，在 Zeabur 掛一個 Volume 並把 PROFILE_DIR 指過去。
+PROFILE_ROOT = Path(
+    os.environ.get("PROFILE_DIR") or (Path(tempfile.gettempdir()) / "ism_profiles")
+)
+
+# 同一顆 profile 不能同時被兩個 Chrome 開啟（會壞掉），所以要記錄誰正在用。
+_profiles_in_use: set[str] = set()
+_profiles_lock = threading.Lock()
+
+
+def profile_key(username: str) -> str:
+    """帳號 → 資料夾名稱。用雜湊，不把帳號原文寫進路徑裡。"""
+    return hashlib.sha256(username.strip().lower().encode("utf-8")).hexdigest()[:24]
+
+
+def acquire_user_profile(username: str) -> tuple[Path, str | None]:
+    """借出這個帳號專用的持久 profile。
+
+    回傳 (資料夾, 佔用鍵)。佔用鍵是 None 表示該帳號已經有另一個工作在跑，
+    這次改用一次性的暫存 profile —— 兩個 Chrome 共用同一個 user-data-dir 會
+    出問題，寧可讓這次多驗一次碼。
+    """
+    key = profile_key(username)
+    with _profiles_lock:
+        if key in _profiles_in_use:
+            return create_temp_profile_dir(), None
+        _profiles_in_use.add(key)
+
+    path = PROFILE_ROOT / key
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        release_user_profile(key)
+        return create_temp_profile_dir(), None
+    return path, key
+
+
+def release_user_profile(key: str | None) -> None:
+    """把持久 profile 還回去（資料夾保留，下次同一個帳號再用）。"""
+    if not key:
+        return
+    with _profiles_lock:
+        _profiles_in_use.discard(key)
+
+
+def create_temp_profile_dir() -> Path:
+    """一次性的暫存 profile（自我檢測、或持久 profile 正被佔用時用）。"""
     return Path(tempfile.mkdtemp(prefix="tigerair_profile_"))
+
+
+# 舊名字，讓既有呼叫端（/selftest）不用改
+create_profile_dir = create_temp_profile_dir
 
 
 def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
@@ -94,11 +150,15 @@ def set_download_dir(driver, folder: Path) -> None:
         )
 
 
-def quit_driver(driver, profile_dir: Path | None = None) -> None:
-    """關掉瀏覽器並清掉暫存 profile；任一步失敗都不該讓呼叫端爆掉。"""
+def quit_driver(driver, profile_dir: Path | None = None, delete: bool = True) -> None:
+    """關掉瀏覽器；任一步失敗都不該讓呼叫端爆掉。
+
+    delete=False 用在持久 profile —— 那個資料夾就是「記住這台裝置」的憑據，
+    刪掉的話下次又要重新驗證碼，等於白做。
+    """
     try:
         driver.quit()
     except Exception:
         pass
-    if profile_dir is not None:
+    if delete and profile_dir is not None:
         shutil.rmtree(profile_dir, ignore_errors=True)

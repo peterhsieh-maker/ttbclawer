@@ -1,17 +1,39 @@
 {% extends "base.html" %}
 {% block body %}
 <div class="card">
-  <h1>虎航裝載表PDF下載</h1>
+  <h1>虎航報表下載</h1>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab active" data-job="loading">裝載表 PDF</button>
+    <button type="button" class="tab" data-job="sales">銷售詳情報表</button>
+  </div>
 
   <form method="post" action="{{ url_for('login') }}" id="login-form">
+    <input type="hidden" name="job_type" id="job_type" value="loading">
+
     <label for="username">ISM 帳號</label>
     <input type="text" id="username" name="username" required autofocus autocomplete="username">
 
     <label for="password">密碼</label>
     <input type="password" id="password" name="password" required autocomplete="current-password">
 
-    <label for="target_date">出庫日期</label>
-    <input type="date" id="target_date" name="target_date" value="{{ today }}" required>
+    <div id="pane-loading">
+      <label for="target_date">出庫日期</label>
+      <input type="date" id="target_date" name="target_date" value="{{ today }}">
+    </div>
+
+    <div id="pane-sales" hidden>
+      <div class="range">
+        <div>
+          <label for="date_from">起始日期</label>
+          <input type="date" id="date_from" name="date_from" value="{{ month_start }}">
+        </div>
+        <div>
+          <label for="date_to">結束日期</label>
+          <input type="date" id="date_to" name="date_to" value="{{ month_end }}">
+        </div>
+      </div>
+    </div>
 
     <label class="check">
       <input type="checkbox" id="remember" checked>
@@ -23,6 +45,17 @@
 </div>
 
 <style>
+  .tabs { display: flex; gap: 6px; margin: 0 0 20px; }
+  .tab {
+    flex: 1; margin: 0; padding: 9px 10px;
+    background: #eef1f4; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 6px;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  .tab:hover { background: #e4e9ee; }
+  .tab.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .range { display: flex; gap: 12px; }
+  .range > div { flex: 1; }
   .check {
     display: flex; align-items: center; gap: 8px;
     margin-top: 18px; font-weight: 400; font-size: 13px; color: var(--muted);
@@ -34,7 +67,29 @@
 (function () {
   const userEl = document.getElementById('username');
   const rememberEl = document.getElementById('remember');
+  const jobEl = document.getElementById('job_type');
+  const panes = { loading: document.getElementById('pane-loading'),
+                  sales: document.getElementById('pane-sales') };
   const KEY = 'ism_username';
+  const JOB_KEY = 'ism_job_type';
+
+  function selectJob(job) {
+    jobEl.value = job;
+    for (const [k, pane] of Object.entries(panes)) {
+      pane.hidden = (k !== job);
+      // 隱藏的欄位要一起停用，否則瀏覽器仍會對 required 的空欄位做驗證，
+      // 而使用者根本看不到那個欄位，只會覺得按了送出沒反應
+      pane.querySelectorAll('input').forEach(i => { i.disabled = (k !== job); });
+    }
+    document.querySelectorAll('.tab').forEach(t => {
+      t.classList.toggle('active', t.dataset.job === job);
+    });
+    try { localStorage.setItem(JOB_KEY, job); } catch (e) {}
+  }
+
+  document.querySelectorAll('.tab').forEach(t => {
+    t.addEventListener('click', () => selectJob(t.dataset.job));
+  });
 
   // 只記帳號。密碼一律交給瀏覽器內建的密碼管理員（存在 OS 金鑰庫、有加密、
   // 每個使用者各自獨立），不放 localStorage —— 那裡是明文，任何 XSS 都讀得到。
@@ -46,17 +101,18 @@
     } else {
       rememberEl.checked = false;
     }
-  } catch (e) { /* 無痕模式等情況讀不到，忽略 */ }
+    selectJob(localStorage.getItem(JOB_KEY) === 'sales' ? 'sales' : 'loading');
+  } catch (e) {
+    selectJob('loading');
+  }
 
   document.getElementById('login-form').addEventListener('submit', function () {
     try {
       if (rememberEl.checked) localStorage.setItem(KEY, userEl.value.trim());
       else localStorage.removeItem(KEY);
-    } catch (e) { /* 同上 */ }
+    } catch (e) { /* 無痕模式等情況，忽略 */ }
   });
 
-  // 送出後會馬上跳到等待頁（真正的進度顯示在那裡），這個遮罩只是蓋住
-  // 中間那一瞬間，順便防止使用者連按送出鈕
   bindWaitOverlay('login-form', 'submit-btn', '正在送出 ...', '馬上就好。');
 })();
 </script>
