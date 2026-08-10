@@ -1,12 +1,15 @@
 """銷售詳情報表下載。
 
-重要前提：這個頁面我沒有實際看過（需要登入），所以下面的選擇器是依據
-「它跟裝載表頁是同一套 Quasar 應用」推測出來的，用的是形狀而不是死字串：
-日期欄位靠「有日曆 icon 的 q-field」找、按鈕靠文字關鍵字找。
+選擇器依實際頁面的 DOM 寫成（從瀏覽器存下來的 HTML 確認過），不是推測：
 
-因此 run() 會在每個關鍵步驟「無條件」擷取頁面結構（不是只在失敗時），
-第一次跑完就能從 /debug 看到實際的欄位標題與按鈕文字。萬一推測不中，
-那份現場就是把選擇器改對所需要的全部資訊。
+    報表類型   div[role=radio][aria-label=...]  —— Quasar q-option-group，不是分頁
+    日期範圍   兩個 label.q-field，標題是「訂單確認日期起」「訂單確認日期迄」
+    下載       form 裡的 button[type=submit]
+    重設       button[type=reset]  ← 絕對不能誤點
+
+有一個關鍵順序：**日期欄位會隨報表類型改變**。預設的「每日銷售報表」只有一個
+「訂單成立日期」，選到「銷售詳情報表」之後才會換成起、迄兩個欄位。所以一定要
+先確認 radio 真的選中了，再去找日期欄位。
 """
 
 import time
@@ -17,45 +20,30 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.common.exceptions import TimeoutException
 
-from crawler import (
-    DETAIL_OPEN_TIMEOUT,
-    DOWNLOAD_TIMEOUT,
-    LoadingListCrawler,
-    RunResult,
-)
+from crawler import DETAIL_OPEN_TIMEOUT, DOWNLOAD_TIMEOUT, LoadingListCrawler, RunResult
 
 SALES_URL = "https://ism.tigerairtw.com/6757admin16888/sales-report"
 
-# 「銷售詳情報表」這個分頁／選項。中英文都收，字串比對用 contains 放寬。
-DETAIL_TAB_XPATH = (
-    "//*[self::button or self::a or self::div or self::span or contains(@class,'q-tab')"
-    " or contains(@class,'q-item')]"
-    "[contains(normalize-space(.), '銷售詳情報表')"
-    " or contains(normalize-space(.), '詳情報表')"
-    " or contains(translate(normalize-space(.),"
-    " 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'sales detail')]"
+REPORT_TYPE = "銷售詳情報表"
+
+# 有日曆 icon 的日期欄位（不分標題）—— 找不到指定標題時的退路
+DATE_FIELDS_XPATH = (
+    "//label[contains(@class,'q-field')][.//i[contains(@class,'ti-calendar')]]"
 )
 
-# 有日曆 icon 的日期欄位。銷售報表要設「起」「迄」兩個，取畫面上的前兩個。
-DATE_FIELDS_XPATH = "//label[contains(@class,'q-field')][.//i[contains(@class,'ti-calendar')]]"
 
-# 下載／匯出鈕。這個站的裝載表用的是「下載…」，報表類常見「匯出」「Export」。
-DOWNLOAD_BTN_XPATH = (
-    "//*[(self::button or self::a or contains(@class,'q-btn'))]"
-    "[contains(normalize-space(.), '下載') or contains(normalize-space(.), '匯出')"
-    " or contains(normalize-space(.), '導出') or contains(normalize-space(.), '輸出')"
-    " or contains(translate(normalize-space(.),"
-    " 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'download')"
-    " or contains(translate(normalize-space(.),"
-    " 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'export')]"
-)
+def _radio_xpath(label: str) -> str:
+    return f"//*[@role='radio'][@aria-label='{label}']"
 
-# 查詢鈕（有些報表要先查詢才會出現下載）
-SEARCH_BTN_XPATH = (
-    "//*[(self::button or self::a or contains(@class,'q-btn'))]"
-    "[normalize-space(.)='查詢' or normalize-space(.)='搜尋'"
-    " or normalize-space(.)='Search' or normalize-space(.)='Query']"
-)
+
+def _date_field_xpath(keyword: str) -> str:
+    """標題含指定關鍵字、且有日曆 icon 的欄位。"""
+    return (
+        "//label[contains(@class,'q-field')]"
+        "[.//i[contains(@class,'ti-calendar')]]"
+        "[.//div[contains(@class,'q-field__label')"
+        f" and contains(normalize-space(.), '{keyword}')]]"
+    )
 
 
 def default_range(today: date | None = None) -> tuple[str, str]:
@@ -85,157 +73,121 @@ class SalesReportCrawler(LoadingListCrawler):
         self.driver.get(SALES_URL)
         try:
             WebDriverWait(self.driver, 40).until(
-                lambda d: bool(d.find_elements(By.CSS_SELECTOR, ".q-field, .q-tab, table.q-table"))
+                lambda d: bool(d.find_elements(By.CSS_SELECTOR, ".q-option-group, .q-field"))
             )
         except TimeoutException:
             pass
-        time.sleep(2)  # 等 Quasar 把子元件也畫完
+        time.sleep(1.5)  # 等 Quasar 把子元件也畫完
         self.ensure_chinese_ui()
 
-    def goto_detail_report(self) -> bool:
-        """切到「銷售詳情報表」。已經在該頁或找不到分頁時回 False。"""
-        tabs = self._visible(DETAIL_TAB_XPATH)
-        if not tabs:
+    def select_report_type(self, label: str = REPORT_TYPE) -> bool:
+        """選取報表類型的 radio，並確認它真的被選中。
+
+        這裡一定要驗證 aria-checked，不能點完就當作成功 —— 之前就是誤以為
+        點到了，結果一直停在預設的「每日銷售報表」，看到的自然是它那個
+        單一「訂單成立日期」欄位。
+        """
+        radios = self._visible(_radio_xpath(label))
+        if not radios:
+            self.log(f"　✗ 找不到「{label}」這個報表類型")
+            self.capture(f"找不到報表類型 {label}")
             return False
-        # 取文字最短的那個：巢狀元素會讓外層容器也命中，但外層文字包含整個選單
-        target = min(tabs, key=lambda e: len(e.text.strip()))
-        try:
-            self.driver.execute_script("arguments[0].click();", target)
-            time.sleep(2)
-            self._wait_loading_done(timeout=DETAIL_OPEN_TIMEOUT)
+
+        radio = radios[0]
+        if radio.get_attribute("aria-checked") == "true":
+            self.log(f"　「{label}」已經是選取狀態")
             return True
+
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", radio)
+        try:
+            radio.click()
         except Exception:
+            self.driver.execute_script("arguments[0].click();", radio)
+
+        try:
+            WebDriverWait(self.driver, 15).until(
+                lambda d: any(
+                    r.get_attribute("aria-checked") == "true"
+                    for r in d.find_elements(By.XPATH, _radio_xpath(label))
+                )
+            )
+        except TimeoutException:
+            self.log(f"　✗ 點了「{label}」但沒有被選取")
+            self.capture(f"{label} 沒被選取")
             return False
 
-    def set_range(self, date_from: str, date_to: str) -> bool:
-        """設定起迄日期。
-
-        兩種可能的介面都試：
-        - 兩個獨立的日期欄位（起、迄各一個）
-        - 一個欄位配 Quasar 的區間日曆（在同一個日曆裡點起、再點迄）
-        """
-        fields = self._visible(DATE_FIELDS_XPATH)
-        self.log(f"　頁面上有 {len(fields)} 個日期欄位")
-
-        if len(fields) >= 2:
-            ok_from = self.set_date_field(fields[0], date_from, label="起始日期")
-            # 每次重抓：設完第一個之後 Quasar 常會重繪，舊的參照會 stale
-            fields = self._visible(DATE_FIELDS_XPATH)
-            ok_to = len(fields) >= 2 and self.set_date_field(
-                fields[1], date_to, label="結束日期"
-            )
-            return ok_from and ok_to
-
-        if len(fields) == 1:
-            self.log("　只有一個日期欄位，當成區間選擇器操作")
-            return self.set_date_range_in_field(fields[0], date_from, date_to)
-
-        self.log("　⚠ 頁面上找不到任何日期欄位")
-        self.capture("找不到日期欄位")
-        return False
-
-    def set_date_range_in_field(self, field_el, date_from: str, date_to: str) -> bool:
-        """在單一欄位的日曆裡選一段區間：先點起始日，再點結束日。
-
-        Quasar 的 q-date 開 range 模式時就是這個操作方式，欄位最後會顯示成
-        「2026/08/01 - 2026/08/10」之類的字串。
-        """
-        try:
-            self.driver.execute_script(
-                "arguments[0].scrollIntoView({block:'center'});", field_el
-            )
-            field_el.find_element(By.CSS_SELECTOR, "i.ti-calendar").click()
-            WebDriverWait(self.driver, 10).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, ".q-date"))
-            )
-        except Exception:
-            self.log("　⚠ 打不開日期區間的日曆")
-            self.capture("打不開區間日曆")
-            return False
-
-        self.capture("區間日曆已開啟")
-
-        for label, target in (("起始日", date_from), ("結束日", date_to)):
-            if not self._click_day_in_popup(target, label):
-                return False
-            time.sleep(0.8)
-
-        # 關掉日曆，讓欄位把選好的區間寫回去
-        try:
-            self.driver.find_element(By.CSS_SELECTOR, "div.text-subtitle1").click()
-        except Exception:
-            try:
-                self.driver.find_element(By.TAG_NAME, "body").click()
-            except Exception:
-                pass
-        time.sleep(1.2)
-
-        shown = ""
-        try:
-            shown = field_el.find_element(
-                By.CSS_SELECTOR, "div.q-field__native"
-            ).text.strip()
-        except Exception:
-            pass
-        self.log(f"　日期欄位現在顯示：{shown or '(讀不到)'}")
-        self.capture("設定區間之後")
+        self.log(f"　已選取報表類型「{label}」")
+        self._wait_loading_done(timeout=DETAIL_OPEN_TIMEOUT)
         return True
 
-    def _click_day_in_popup(self, target: str, label: str) -> bool:
-        """在目前開著的日曆裡，導覽到 target 的年月並點下那一天。"""
-        y, m, d = (int(x) for x in target.split("-"))
-        try:
-            popup = self.driver.find_element(By.CSS_SELECTOR, ".q-date")
-            cur_y, cur_m = self._popup_year_month(popup)
-            delta = (y - cur_y) * 12 + (m - cur_m)
-            for _ in range(abs(delta)):
-                arrows = popup.find_elements(By.CSS_SELECTOR, ".q-date__arrow button")
-                (arrows[1] if delta > 0 else arrows[0]).click()
-                time.sleep(0.35)
+    def find_range_fields(self):
+        """回傳 (起始欄位, 結束欄位)；找不到回 (None, None)。
 
-            for btn in popup.find_elements(
-                By.CSS_SELECTOR, ".q-date__calendar-item--in button"
-            ):
-                if btn.text.strip() == str(d):
-                    self.driver.execute_script("arguments[0].click();", btn)
-                    self.log(f"　已點選{label} {target}")
-                    return True
-            self.log(f"　⚠ 日曆裡找不到{label}的 {d} 號")
-            self.capture(f"日曆裡找不到 {label}")
-            return False
-        except Exception as e:
-            self.log(f"　⚠ 選{label}時出錯（{type(e).__name__}）")
-            self.capture(f"選 {label} 出錯")
-            return False
-
-    def click_search(self) -> None:
-        """有查詢鈕就按一下；沒有就算了（有些報表選完日期會自己查）。"""
-        btns = self._visible(SEARCH_BTN_XPATH)
-        if not btns:
-            return
+        報表類型換掉之後表單會重畫，所以要等「起」「迄」兩個欄位出現，
+        而不是立刻去抓。
+        """
         try:
-            self.driver.execute_script("arguments[0].click();", btns[0])
-            self.log("　已按下查詢")
-            time.sleep(2)
-            self._wait_loading_done(timeout=DETAIL_OPEN_TIMEOUT)
-        except Exception:
+            WebDriverWait(self.driver, 20).until(
+                lambda d: bool(d.find_elements(By.XPATH, _date_field_xpath("起")))
+                and bool(d.find_elements(By.XPATH, _date_field_xpath("迄")))
+            )
+        except TimeoutException:
             pass
 
+        starts = self._visible(_date_field_xpath("起"))
+        ends = self._visible(_date_field_xpath("迄"))
+        if starts and ends:
+            return starts[0], ends[0]
+
+        # 退路：標題若改了字，就用畫面上前兩個有日曆的欄位
+        fields = self._visible(DATE_FIELDS_XPATH)
+        if len(fields) >= 2:
+            self.log("　（用不到「起／迄」標題，改用畫面上前兩個日期欄位）")
+            return fields[0], fields[1]
+
+        self.log(f"　✗ 找不到起迄日期欄位（畫面上有 {len(fields)} 個日期欄位）")
+        self.capture(f"日期欄位只有 {len(fields)} 個")
+        return None, None
+
+    def set_range(self, date_from: str, date_to: str) -> bool:
+        start_el, end_el = self.find_range_fields()
+        if start_el is None:
+            return False
+
+        if not self.set_date_field(start_el, date_from, label="訂單確認日期起"):
+            return False
+        # 設完第一個之後 Quasar 常會重繪，舊的參照會 stale，所以重抓一次
+        _, end_el = self.find_range_fields()
+        if end_el is None:
+            return False
+        return self.set_date_field(end_el, date_to, label="訂單確認日期迄")
+
     def click_download(self) -> bool:
-        """按下載／匯出並等檔案落地。"""
-        btns = self._visible(DOWNLOAD_BTN_XPATH)
+        """按下載並等檔案落地。
+
+        下載鈕就是表單的 submit。務必用 type 定位而不是文字 —— 旁邊那顆
+        「重設」長得幾乎一樣，點錯會把剛填好的日期全部清掉。
+        """
+        btns = self._visible("//form//button[@type='submit']")
         if not btns:
-            self.log("　✗ 找不到下載／匯出按鈕")
+            btns = [
+                b for b in self._visible(
+                    "//button[contains(normalize-space(.), '下載')"
+                    " or contains(normalize-space(.), '匯出')]"
+                )
+                if (b.get_attribute("type") or "") != "reset"
+            ]
+        if not btns:
+            self.log("　✗ 找不到下載按鈕")
             self.capture("找不到下載按鈕")
             return False
 
-        target = min(btns, key=lambda e: len(e.text.strip()))
-        self.log(f"　按下「{target.text.strip()[:30]}」")
         before = set(self.download_dir.iterdir())
+        self.log("　按下下載 ...")
         try:
-            self._click_robust(target)
+            self._click_robust(btns[0])
         except Exception:
-            self.driver.execute_script("arguments[0].click();", target)
+            self.driver.execute_script("arguments[0].click();", btns[0])
 
         new_files = self._wait_for_download(before, timeout=DOWNLOAD_TIMEOUT)
         if not new_files:
@@ -254,15 +206,10 @@ class SalesReportCrawler(LoadingListCrawler):
         self.log(f"銷售詳情報表：{date_from} ~ {date_to}")
         self.log("正在開啟銷售報表頁 ...")
         self.open_sales_page()
-        # 無條件留一份現場：這個頁面的結構還沒被實地確認過，第一次跑完
-        # 就能從 /debug 看到實際的欄位標題與按鈕文字。
-        self.capture("銷售報表頁（初次進入）")
 
-        if self.goto_detail_report():
-            self.log("　已切到「銷售詳情報表」")
-        else:
-            self.log("　（找不到「銷售詳情報表」分頁，直接在目前頁面繼續）")
-        self.capture("切換分頁後")
+        if not self.select_report_type():
+            result.failed.append("報表類型選不到")
+            return result
 
         if should_stop():
             return result
@@ -271,10 +218,7 @@ class SalesReportCrawler(LoadingListCrawler):
             result.failed.append("日期區間設定失敗")
             self.log("　✗ 起迄日期設不起來，請看「出錯現場」")
             return result
-        self.log(f"　已設定區間 {date_from} ~ {date_to}")
-
-        self.click_search()
-        self.capture("查詢後（準備下載）")
+        self.log(f"　已設定 {date_from} ~ {date_to}")
 
         if should_stop():
             return result
