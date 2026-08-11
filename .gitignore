@@ -14,3 +14,9 @@ instance/
 # Com.exe 是建置產物，邏輯已經還原進 com_tool.py，網站不需要它。
 # 30MB 的執行檔進 repo，每次部署都要多拉一份沒人會執行的東西。
 Com.exe
+
+# 手邊用來對格式的真實報表：裡面是公司實際的庫存數量與金額，不進 repo。
+ERP.XLSX
+華航庫存.xlsx
+TTB code & CI code 對照表格.xlsx
+CI_KZ比對.xlsx
