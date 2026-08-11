@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block title %}採購物流部{% endblock %}
+{% block body %}
+<nav class="nav">
+  <a href="{{ url_for('index') }}">虎航報表下載</a>
+  <span class="here">採購物流部</span>
+</nav>
+
+<div class="card">
+  <h1>華航 CI／KZ 庫存比對</h1>
+  <p class="sub">上傳三份報表，算完會直接下載 <code>CI_KZ比對.xlsx</code>。</p>
+
+  <form id="com-form">
+    <label for="erp">1. ERP 庫存表</label>
+    <input type="file" id="erp" name="erp" accept=".xlsx,.xlsm,.xls" required>
+    <p class="hint">原本的 <code>ERP.XLSX</code>。欄位名稱在第 4 列，需要有 品號、庫別、庫別名稱、庫存數量。</p>
+
+    <label for="mapping">2. TTB code &amp; CI code 對照表格</label>
+    <input type="file" id="mapping" name="mapping" accept=".xlsx,.xlsm,.xls" required>
+    <p class="hint">要有「細項」工作表，第一欄 TTB code、第二欄 CI code。</p>
+
+    <label for="kz">3. 華航庫存</label>
+    <input type="file" id="kz" name="kz" accept=".xlsx,.xlsm,.xls" required>
+    <p class="hint">要有「總表」工作表，欄位名稱在第 2 列，需要有 CI Code 與 TPEKSCI／TPEKNCP／TSAKNCI／KHHKNCI／RMQKNCI。</p>
+
+    <button type="submit" id="com-btn">開始比對</button>
+  </form>
+
+  <div class="result" id="com-result" hidden></div>
+
+  <div class="note">
+    算出來的東西：
+    <ul>
+      <li>輸出檔有三個工作表 —— <b>ERP庫存</b>（整理後的明細）、<b>KZ庫存</b>（華航原始總表）、<b>比對結果</b>。</li>
+      <li>台北的 KZ 數量是 TPEKSCI ＋ TPEKNCP 兩個倉相加。</li>
+      <li>差異 ＝ ERP 數量 － KZ 數量，正數代表 ERP 這邊比較多。</li>
+      <li>只有一邊有的品項也會列出來（差異就是它的全部數量）。</li>
+      <li>檔案只在記憶體裡處理，算完即丟，不會留在伺服器上。</li>
+    </ul>
+  </div>
+</div>
+
+<style>
+  input[type=file] {
+    width: 100%;
+    padding: 9px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #fff;
+    font-size: 14px;
+    font-family: inherit;
+    color: var(--ink);
+  }
+  input[type=file]:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
+  input[type=file]::file-selector-button {
+    margin-right: 12px; padding: 5px 12px;
+    border: 1px solid var(--line); border-radius: 5px;
+    background: #eef1f4; color: var(--ink);
+    font-family: inherit; font-size: 13px; cursor: pointer;
+  }
+  input[type=file]::file-selector-button:hover { background: #e4e9ee; }
+  .hint { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; }
+  code {
+    padding: 1px 5px; border-radius: 4px;
+    background: #eef1f4; font-size: 12.5px;
+  }
+  .result {
+    margin-top: 20px; padding: 12px 14px;
+    border-radius: 6px; font-size: 14px;
+    border: 1px solid #a6e0bd; background: #ecfdf3; color: #05603a;
+  }
+  .result[hidden] { display: none; }
+  .result.bad { border-color: #fecdca; background: var(--danger-bg); color: var(--danger); }
+</style>
+
+<script>
+(function () {
+  const form = document.getElementById('com-form');
+  const btn = document.getElementById('com-btn');
+  const box = document.getElementById('com-result');
+
+  function show(message, bad) {
+    box.textContent = message;
+    box.classList.toggle('bad', !!bad);
+    box.hidden = false;
+  }
+
+  form.addEventListener('submit', async function (e) {
+    // 不走一般表單送出：結果是一個檔案，頁面不會換頁，按鈕就會一直卡在
+    // 「計算中」。改用 fetch 才有辦法在下載結束後把畫面收回來。
+    e.preventDefault();
+    box.hidden = true;
+    btn.disabled = true;
+    btn.textContent = '計算中 ...';
+
+    try {
+      const resp = await fetch("{{ url_for('purchasing_compare') }}", {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' },
+        body: new FormData(form),
+      });
+
+      if (!resp.ok) {
+        let msg = '伺服器回應 ' + resp.status;
+        try {
+          const j = await resp.json();
+          if (j && j.error) msg = j.error;
+        } catch (err) { /* 非 JSON 的錯誤頁，就用上面的狀態碼 */ }
+        show(msg, true);
+        return;
+      }
+
+      const rows = resp.headers.get('X-Row-Count');
+      const url = URL.createObjectURL(await resp.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'CI_KZ比對.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // 馬上 revoke 的話，部分瀏覽器還沒開始寫檔就被抽掉來源，下載會失敗
+      setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      show('完成，共 ' + rows + ' 筆，檔案已開始下載。', false);
+    } catch (err) {
+      show('連線中斷：' + err, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '開始比對';
+    }
+  });
+})();
+</script>
+{% endblock %}

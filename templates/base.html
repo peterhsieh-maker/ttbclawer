@@ -79,6 +79,17 @@
   }
   .note ul { margin: 8px 0 0; padding-left: 18px; }
 
+  /* 部門切換列。只放在入口的兩頁（首頁、採購物流部）—— 任務進行中的頁面
+     擺這個，等於邀請使用者中途跳走，那顆瀏覽器就會留在那裡等逾時。 */
+  .nav { display: flex; gap: 6px; margin: 0 0 16px; flex-wrap: wrap; }
+  .nav a, .nav .here {
+    padding: 7px 14px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; text-decoration: none;
+  }
+  .nav a { color: var(--muted); background: #e7ebf0; }
+  .nav a:hover { background: #dbe1e8; color: var(--ink); }
+  .nav .here { color: #fff; background: var(--brand); }
+
   /* 等待遮罩：送出表單後蓋住畫面，避免使用者以為沒反應而重複送出。 */
   .overlay {
     position: fixed; inset: 0; z-index: 50;

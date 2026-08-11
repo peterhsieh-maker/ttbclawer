@@ -1,3 +1,8 @@
 flask>=3.0
 gunicorn>=21.2
 selenium>=4.20
+# 採購物流部的 CI／KZ 比對用。上限鎖住是有意義的：比對結果要跟原本的
+# Com.exe 一模一樣，而 pandas 的大版本改過 groupby／dtype 的預設行為。
+# 目前驗證過的組合是 pandas 3.0.5 + openpyxl 3.1.5。
+pandas>=2.2,<3.1
+openpyxl>=3.1,<4

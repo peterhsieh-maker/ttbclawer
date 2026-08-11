@@ -12,6 +12,7 @@
 登入狀態一起銷毀。
 """
 
+import io
 import os
 import re
 import shutil
@@ -38,11 +39,16 @@ from flask import (
 )
 
 import browser
+import com_tool
 from crawler import LIST_URL, LoginError, MfaRejected
 from sales import default_range as sales_default_range
 from session_manager import SessionManager, State
 
 app = Flask(__name__)
+
+# 採購物流部那頁要收三個 Excel。報表通常只有一兩 MB，給到 32 MB 已經很寬鬆，
+# 但還是要設上限：不設的話 Flask 會把任意大小的 body 全讀進記憶體。
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
 # 沒設 SECRET_KEY 的話每次重啟都會換一把 —— 重啟後大家等於被登出，
 # 對這種短任務系統可以接受，但正式部署還是建議在 Zeabur 設一個固定值。
@@ -523,6 +529,66 @@ def _run_job(sess) -> None:
             )
             sess.driver = None
             sess.profile_dir = None
+
+
+# ---------- 採購物流部 ----------
+#
+# 跟上面的爬蟲流程沒有交集：不開瀏覽器、不用登入、也不佔 SessionManager 的名額。
+# 三個檔案上傳進來、算完直接回傳，全程在記憶體裡，伺服器不留任何檔案。
+
+COM_FIELDS = (
+    ("erp", com_tool.ERP_LABEL),
+    ("mapping", com_tool.MAP_LABEL),
+    ("kz", com_tool.KZ_LABEL),
+)
+
+
+def _com_error(message: str, status: int = 400):
+    """比對失敗。前端是 fetch，回 JSON；沒有 JS 時退回 flash + 導回原頁。"""
+    if request.accept_mimetypes.accept_json and not request.accept_mimetypes.accept_html:
+        return jsonify({"error": message}), status
+    flash(message)
+    return redirect(url_for("purchasing"))
+
+
+@app.route("/purchasing")
+def purchasing():
+    return render_template("purchasing.html")
+
+
+@app.route("/purchasing/compare", methods=["POST"])
+def purchasing_compare():
+    uploads = []
+    for field, label in COM_FIELDS:
+        f = request.files.get(field)
+        if f is None or not f.filename:
+            return _com_error(f"請選擇「{label}」")
+        uploads.append(f.read())
+
+    try:
+        content, rows = com_tool.compare(*uploads)
+    except com_tool.ComInputError as e:
+        return _com_error(str(e))
+    except Exception as e:
+        # 欄位齊全但內容不對（例如庫存數量欄混進文字）會走到這裡。堆疊留在
+        # 伺服器 log，使用者只會看到型別和訊息 —— 足夠回報，又不外洩路徑。
+        app.logger.exception("CI/KZ 比對失敗")
+        return _com_error(f"計算時發生非預期錯誤：{type(e).__name__}: {e}")
+
+    resp = send_file(
+        io.BytesIO(content),
+        as_attachment=True,
+        download_name=com_tool.OUTPUT_NAME,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    # 下載本身不會告訴前端算了幾筆，靠這個 header 帶回去顯示
+    resp.headers["X-Row-Count"] = str(rows)
+    return resp
+
+
+@app.errorhandler(413)
+def too_large(e):
+    return _com_error("檔案太大（單次上傳上限 32 MB），請確認選到的是報表檔", 413)
 
 
 if __name__ == "__main__":
