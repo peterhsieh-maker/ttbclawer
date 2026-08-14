@@ -90,9 +90,26 @@
   const fillEl = document.getElementById('bar-fill');
   const targetDate = {{ target_date | tojson }};
   let timer = null;
+  let downloadStarted = false;
 
   function stopPolling() {
     if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  // 跑完就自動存檔，不必等使用者按按鈕。忘記按的代價很重：閒置逾時後
+  // work_dir 會連同 zip 一起被刪掉（session_manager.destroy），只能整個重跑。
+  //
+  // 用看不見的 iframe，而不是 downloadForm.submit() 或 location.href ——
+  // /download 在 session 已經被回收時回的是「導回首頁」的 redirect，那兩種
+  // 寫法會把這一頁整個換掉，進度和 log 一起消失。塞進 iframe 的話被導走的
+  // 只有那個 iframe，畫面留著。正常情況回的是 attachment，瀏覽器直接存檔。
+  function startDownload() {
+    if (downloadStarted) return;   // 兩輪輪詢同時拿到 done 就會觸發兩次，
+    downloadStarted = true;        // Chrome 會跳出「要下載多個檔案嗎」
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.src = downloadForm.action;
+    document.body.appendChild(frame);
   }
 
   function renderProgress(data) {
@@ -146,12 +163,22 @@
         `${targetDate}：找到 ${data.found} 筆，成功下載 ${data.downloaded} 筆。${failedNote}`;
       summaryEl.hidden = false;
       if (data.file_count > 0) {
-        downloadForm.hidden = false;
-        document.getElementById('download-btn').textContent =
-          data.has_zip ? `下載 zip（${data.file_count} 個檔案）` : '下載檔案';
-        subtitleEl.textContent = data.has_zip
-          ? '按下面的按鈕把 zip 存到電腦裡，或逐一下載。'
-          : '按下面的按鈕把檔案存到電腦裡。';
+        // /download 只有這兩種情況給得出東西（zip，或唯一的那個檔案），
+        // 其餘會 abort(404)。不先問清楚就自動觸發，使用者會看到「已自動
+        // 開始下載」但下載資料夾裡什麼都沒有。
+        if (data.has_zip || data.file_count === 1) {
+          startDownload();
+          // 按鈕留著當備援，並改成「重新下載」—— 沒有點擊行為的自動下載
+          // 可能被瀏覽器設定擋掉，擋掉時這顆就是唯一的出路。
+          downloadForm.hidden = false;
+          document.getElementById('download-btn').textContent =
+            data.has_zip ? `重新下載 zip（${data.file_count} 個檔案）` : '重新下載';
+          subtitleEl.textContent =
+            '已自動開始下載，檔案會存到瀏覽器的下載資料夾。沒有反應的話按下面的按鈕。';
+        } else {
+          subtitleEl.textContent =
+            '打包沒有成功，請用下面的「逐一下載」把檔案存下來。';
+        }
         if (data.file_count > 1) document.getElementById('files-form').hidden = false;
       } else {
         subtitleEl.textContent = '沒有找到可下載的資料。';
