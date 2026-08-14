@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% block body %}
 <div class="card">
-  <h1>輸入郵件驗證碼</h1>
-  <p class="sub">帳號密碼已送出，ISM 應該已經寄驗證碼到你的信箱。收到後填在下面。</p>
+  <h1>輸入驗證碼</h1>
+  <p class="sub">驗證碼已寄到你的信箱。</p>
 
   <form method="post" action="{{ url_for('mfa') }}" id="mfa-form" autocomplete="off">
     <label for="code">驗證碼</label>
@@ -13,12 +13,12 @@
   </form>
 
   <div class="note">
-    填錯可以直接再試一次，不用重新登入。若信一直沒來，回首頁重新開始。
+    填錯可以直接重試，不用重新登入。信一直沒來的話，回首頁重新開始。
   </div>
 </div>
 
 <script>
 // 送出後會馬上跳到等待頁，這個遮罩只蓋住中間那一瞬間
-bindWaitOverlay('mfa-form', 'mfa-btn', '正在送出 ...', '馬上就好。');
+bindWaitOverlay('mfa-form', 'mfa-btn', '正在送出驗證碼', '');
 </script>
 {% endblock %}

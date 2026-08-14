@@ -1,14 +1,10 @@
 {% extends "base.html" %}
 {% block body %}
 <div class="card">
-  <h1 id="title">{% if state == 'verifying' %}正在驗證 ...{% else %}正在登入 ISM ...{% endif %}</h1>
+  <h1 id="title">{% if state == 'verifying' %}正在驗證{% else %}正在登入 ISM{% endif %}</h1>
   <p class="sub" id="note">
-    {% if state == 'verifying' %}
-      驗證通過後會直接開始下載。
-    {% else %}
-      系統正在開啟瀏覽器並送出你的帳號密碼。
-    {% endif %}
-    這一步大約需要 20–40 秒，請不要關閉或重新整理這個頁面。
+    {% if state == 'verifying' %}驗證通過後會直接開始下載。{% endif %}
+    約需 20–40 秒，請勿關閉或重新整理此頁。
   </p>
 
   <div class="spinner"></div>
@@ -69,7 +65,7 @@
       } else if (data.state === 'running' || data.state === 'done' || data.state === 'error') {
         location.href = '{{ url_for("progress") }}';
       } else if (data.state === 'verifying') {
-        titleEl.textContent = '正在驗證 ...';
+        titleEl.textContent = '正在驗證';
       }
     } catch (e) {
       // 暫時連不上不必吵使用者，下一輪會補上

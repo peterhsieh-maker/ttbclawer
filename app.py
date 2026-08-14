@@ -50,9 +50,33 @@ app = Flask(__name__)
 # 但還是要設上限：不設的話 Flask 會把任意大小的 body 全讀進記憶體。
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
-# 沒設 SECRET_KEY 的話每次重啟都會換一把 —— 重啟後大家等於被登出，
-# 對這種短任務系統可以接受，但正式部署還是建議在 Zeabur 設一個固定值。
-app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32)
+def _secret_key() -> bytes:
+    """SECRET_KEY 沒設固定值時，第一次啟動生一把、存檔後沿用。
+
+    每次啟動都換新 key 的話，所有人的 cookie 立刻失效 —— 正在跑的任務會
+    整批斷線找不回來。存在 PROFILE_ROOT 裡：那個位置掛了 Volume 的話
+    （README 建議的部署方式），連重新部署都不會把使用者踢出去。
+    """
+    env = os.environ.get("SECRET_KEY")
+    if env:
+        return env.encode("utf-8")
+    keyfile = browser.PROFILE_ROOT / ".flask_secret_key"
+    try:
+        key = keyfile.read_bytes()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = os.urandom(32)
+    try:
+        keyfile.parent.mkdir(parents=True, exist_ok=True)
+        keyfile.write_bytes(key)
+    except OSError:
+        pass  # 寫不進去就跟原本一樣：單次隨機，重啟才會換
+    return key
+
+
+app.secret_key = _secret_key()
 
 manager = SessionManager(
     max_sessions=int(os.environ.get("MAX_SESSIONS", "3")),
@@ -494,10 +518,7 @@ def _run_job(sess) -> None:
         if sess.should_stop():
             return  # 已經被回收了，不用再打包
 
-        files = sorted(
-            f for f in sess.crawler.download_dir.iterdir()
-            if f.is_file() and not f.name.endswith(".crdownload")
-        )
+        files = _result_files(sess)
         # 只有一個檔案時不打包 —— 為了一個檔案還要解壓縮很沒道理
         if len(files) > 1:
             base = sess.work_dir / _archive_name(sess)
@@ -592,5 +613,5 @@ def too_large(e):
 
 
 if __name__ == "__main__":
-    # 本機測試用。正式部署走 gunicorn（見 zbpack.json）。
+    # 本機測試用。正式部署走 gunicorn（見 Dockerfile 的 CMD）。
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), threaded=True)

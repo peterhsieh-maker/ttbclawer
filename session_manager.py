@@ -82,6 +82,9 @@ class Session:
         # 跑的過程中要讀 crawler 身上那個一直在變的 result，才有即時進度；
         # self.result 要等 run() 回來才會填，只能當跑完後的備援。
         res = (self.crawler.result if self.crawler else None) or self.result
+        # 數檔案是磁碟 I/O，別拿著鎖做 —— 爬蟲執行緒每寫一行 log 都要搶
+        # 同一把鎖，拿著鎖掃資料夾會讓下載主流程跟著磁碟一起等。
+        file_count = self._file_count()
         with self._lock:
             return {
                 "state": self.state.value,
@@ -94,7 +97,7 @@ class Session:
                 "downloaded": res.downloaded if res else 0,
                 "failed": list(res.failed) if res else [],
                 "has_zip": self.zip_path is not None and self.zip_path.exists(),
-                "file_count": self._file_count(),
+                "file_count": file_count,
                 "captures": len(self.crawler.captures) if self.crawler else 0,
             }
 

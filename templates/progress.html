@@ -2,7 +2,7 @@
 {% block body %}
 <div class="card">
   <h1 id="heading">正在下載 {{ target_date }} 的裝載表</h1>
-  <p class="sub" id="subtitle">請保持這個分頁開著，完成後這裡會出現下載按鈕。</p>
+  <p class="sub" id="subtitle">完成後會自動開始下載，請保持此分頁開啟。</p>
 
   <div id="summary" class="summary" hidden></div>
 
@@ -21,11 +21,11 @@
   </form>
 
   <form id="files-form" action="{{ url_for('files') }}" method="get" hidden>
-    <button type="submit" class="ghost">逐一下載（不想解壓縮的話用這個）</button>
+    <button type="submit" class="ghost">逐一下載</button>
   </form>
 
   <form id="debug-form" action="{{ url_for('debug') }}" method="get" hidden>
-    <button type="submit" class="ghost">看出錯現場（截圖與頁面資訊）</button>
+    <button type="submit" class="ghost">查看出錯現場</button>
   </form>
 
   <form action="{{ url_for('finish') }}" method="post">
@@ -174,7 +174,7 @@
           document.getElementById('download-btn').textContent =
             data.has_zip ? `重新下載 zip（${data.file_count} 個檔案）` : '重新下載';
           subtitleEl.textContent =
-            '已自動開始下載，檔案會存到瀏覽器的下載資料夾。沒有反應的話按下面的按鈕。';
+            '已自動開始下載。沒有反應的話，按下面的按鈕。';
         } else {
           subtitleEl.textContent =
             '打包沒有成功，請用下面的「逐一下載」把檔案存下來。';
@@ -187,7 +187,7 @@
     } else if (data.state === 'error') {
       stopPolling();
       headingEl.textContent = '執行中斷';
-      subtitleEl.textContent = '請確認資訊後回首頁重新開始；若持續失敗請把下面的訊息給管理者。';
+      subtitleEl.textContent = '請回首頁重新開始；持續失敗的話，把下面的訊息提供給管理者。';
       summaryEl.textContent = data.error || '發生未知錯誤';
       summaryEl.classList.add('bad');
       summaryEl.hidden = false;

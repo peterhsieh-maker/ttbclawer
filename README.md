@@ -162,7 +162,7 @@ GUNICORN_CMD_ARGS=--workers 1 --threads 8 --timeout 300
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
-| `SECRET_KEY` | 每次啟動隨機 | Flask cookie 簽章。**建議設固定值**，否則每次重新部署所有人等於被登出 |
+| `SECRET_KEY` | 自動生成並存檔 | Flask cookie 簽章。沒設的話第一次啟動會生一把存進 `PROFILE_DIR` 沿用；`PROFILE_DIR` 沒掛 Volume 時重新部署仍會換 key（＝所有人被登出），要避免就設固定值 |
 | `MAX_SESSIONS` | `3` | 同時最多幾個人在跑。每顆 Chrome 約吃 300–500MB，照方案記憶體調 |
 | `IDLE_TIMEOUT` | `900` | 幾秒沒動靜就回收瀏覽器（預設 15 分鐘） |
 | `PROFILE_DIR` | 系統暫存區 | 各帳號的瀏覽器 profile 放哪。**掛 Volume 指到這裡**，重新部署後就不必再驗一次碼 |

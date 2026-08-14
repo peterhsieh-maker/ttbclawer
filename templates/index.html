@@ -42,7 +42,7 @@
 
     <label class="check">
       <input type="checkbox" id="remember" checked>
-      <span>記住我的帳號（只記帳號，密碼交給瀏覽器保管）</span>
+      <span>記住帳號</span>
     </label>
 
     <button type="submit" id="submit-btn">開始</button>
@@ -50,15 +50,19 @@
 </div>
 
 <style>
-  .tabs { display: flex; gap: 6px; margin: 0 0 20px; }
-  .tab {
-    flex: 1; margin: 0; padding: 9px 10px;
-    background: #eef1f4; color: var(--muted);
-    border: 1px solid var(--line); border-radius: 6px;
-    font-size: 14px; font-weight: 600; cursor: pointer;
+  .tabs {
+    display: flex; gap: 4px; margin: 14px 0 20px;
+    padding: 4px; border-radius: 10px; background: #eaeef3;
   }
-  .tab:hover { background: #e4e9ee; }
-  .tab.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .tab {
+    flex: 1; margin: 0; padding: 8px 10px;
+    background: transparent; color: var(--muted);
+    border: 0; border-radius: 7px;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab.active { background: #fff; color: var(--brand); box-shadow: 0 1px 2px rgba(16,24,40,.1); }
   .range { display: flex; gap: 12px; }
   .range > div { flex: 1; }
   .check {
@@ -118,7 +122,7 @@
     } catch (e) { /* 無痕模式等情況，忽略 */ }
   });
 
-  bindWaitOverlay('login-form', 'submit-btn', '正在送出 ...', '馬上就好。');
+  bindWaitOverlay('login-form', 'submit-btn', '正在啟動瀏覽器', '幾秒後會進入登入流程。');
 })();
 </script>
 {% endblock %}
