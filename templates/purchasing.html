@@ -8,19 +8,28 @@
 
 <div class="card">
   <h1>華航 CI／KZ 庫存比對</h1>
-  <p class="sub">上傳三份報表，算完會直接下載 <code>CI_KZ比對.xlsx</code>。</p>
+  <p class="sub">把三份報表拖進下面的框（或點擊選擇），算完會直接下載 <code>CI_KZ比對.xlsx</code>。</p>
 
   <form id="com-form">
     <label for="erp">1. ERP 庫存表</label>
-    <input type="file" id="erp" name="erp" accept=".xlsx,.xlsm,.xls" required>
+    <div class="dropzone">
+      <input type="file" id="erp" name="erp" accept=".xlsx,.xlsm,.xls" required>
+      <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
+    </div>
     <p class="hint">原本的 <code>ERP.XLSX</code>。欄位名稱在第 4 列，需要有 品號、庫別、庫別名稱、庫存數量。</p>
 
     <label for="mapping">2. TTB code &amp; CI code 對照表格</label>
-    <input type="file" id="mapping" name="mapping" accept=".xlsx,.xlsm,.xls" required>
+    <div class="dropzone">
+      <input type="file" id="mapping" name="mapping" accept=".xlsx,.xlsm,.xls" required>
+      <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
+    </div>
     <p class="hint">要有「細項」工作表，第一欄 TTB code、第二欄 CI code。</p>
 
     <label for="kz">3. 華航庫存</label>
-    <input type="file" id="kz" name="kz" accept=".xlsx,.xlsm,.xls" required>
+    <div class="dropzone">
+      <input type="file" id="kz" name="kz" accept=".xlsx,.xlsm,.xls" required>
+      <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
+    </div>
     <p class="hint">要有「總表」工作表，欄位名稱在第 2 列，需要有 CI Code 與 TPEKSCI／TPEKNCP／TSAKNCI／KHHKNCI／RMQKNCI。</p>
 
     <button type="submit" id="com-btn">開始比對</button>
@@ -38,24 +47,32 @@
 </div>
 
 <style>
-  input[type=file] {
-    width: 100%;
-    padding: 9px 12px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
+  /* 拖曳區的原生 file input 以透明狀態撐滿整塊：拖放和點擊都直接落在
+     原生元件上（瀏覽器本來就接受把檔案拖到 file input），required 驗證
+     也照常運作 —— 不能改用 display:none，隱藏的必填欄位驗證會靜默失敗。 */
+  .dropzone {
+    position: relative;
+    border: 1.5px dashed var(--field-line);
+    border-radius: 8px;
+    padding: 18px 14px;
+    text-align: center;
     background: #fff;
+    color: var(--muted);
     font-size: 14px;
-    font-family: inherit;
-    color: var(--ink);
+    transition: border-color .15s, background .15s, box-shadow .15s;
   }
-  input[type=file]:focus { outline: 2px solid var(--brand); outline-offset: -1px; }
-  input[type=file]::file-selector-button {
-    margin-right: 12px; padding: 5px 12px;
-    border: 1px solid var(--line); border-radius: 5px;
-    background: #eef1f4; color: var(--ink);
-    font-family: inherit; font-size: 13px; cursor: pointer;
+  .dropzone input[type=file] {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    opacity: 0; cursor: pointer;
   }
-  input[type=file]::file-selector-button:hover { background: #e4e9ee; }
+  .dropzone:hover, .dropzone.drag { border-color: var(--brand); background: #f4f8fc; }
+  .dropzone:focus-within { border-color: var(--brand); box-shadow: 0 0 0 3px var(--ring); }
+  .dropzone.filled {
+    border-style: solid; border-color: var(--brand);
+    background: #f4f8fc; color: var(--ink); font-weight: 600;
+  }
+  .dz-text { pointer-events: none; word-break: break-all; }
   .hint { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; }
   code {
     padding: 1px 5px; border-radius: 4px;
@@ -81,6 +98,34 @@
     box.classList.toggle('bad', !!bad);
     box.hidden = false;
   }
+
+  // 拖放本身是原生行為（input 撐滿整個 dropzone），這裡只管畫面：
+  // 拖過去時高亮、選好後把提示文字換成檔名。
+  document.querySelectorAll('.dropzone').forEach(function (zone) {
+    const input = zone.querySelector('input[type=file]');
+    const text = zone.querySelector('.dz-text');
+    const idle = text.textContent;
+
+    input.addEventListener('change', function () {
+      const f = input.files[0];
+      text.textContent = f ? f.name : idle;
+      zone.classList.toggle('filled', !!f);
+    });
+    ['dragenter', 'dragover'].forEach(function (ev) {
+      input.addEventListener(ev, function () { zone.classList.add('drag'); });
+    });
+    ['dragleave', 'drop'].forEach(function (ev) {
+      input.addEventListener(ev, function () { zone.classList.remove('drag'); });
+    });
+  });
+
+  // 沒對準框、掉在頁面其他地方時，瀏覽器預設會直接開啟那個檔案、
+  // 整頁跳走 —— 擋掉。拖曳區內維持預設行為，drop 才進得了 input。
+  ['dragover', 'drop'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      if (!(e.target.closest && e.target.closest('.dropzone'))) e.preventDefault();
+    });
+  });
 
   form.addEventListener('submit', async function (e) {
     // 不走一般表單送出：結果是一個檔案，頁面不會換頁，按鈕就會一直卡在
