@@ -4,8 +4,10 @@
 CI_KZ比對.xlsx。搬上網之後檔案由使用者上傳、結果直接回傳，伺服器不留檔。
 
 計算過程與 Com.exe 逐行一致（含幾個看起來奇怪但刻意保留的地方，見註解）。
-改動只有兩處，都不影響數字：讀寫改成走記憶體，以及事先檢查欄位、把
-KeyError 換成看得懂的中文訊息。
+改動有三處：讀寫改成走記憶體；事先檢查欄位、把 KeyError 換成看得懂的中文
+訊息（這兩處不影響數字）；以及 code 欄先清掉前後空白／換行再比對 —— 這處
+會影響數字，但只在來源檔本身髒掉時：2026-08 對照表混進過「\nXG0375」，
+跟華航那邊乾淨的「XG0375」對不起來，同一品項被拆成兩列假差異。
 """
 
 import io
@@ -41,6 +43,15 @@ def _read(data: bytes, what: str, **kwargs) -> pd.DataFrame:
         raise ComInputError(f"讀取「{what}」失敗：{e}") from e
 
 
+def _strip_codes(s: pd.Series) -> pd.Series:
+    """清掉 code 前後的空白／換行（實際發生過：對照表混進「\nXG0375」）。
+
+    只動字串；數字與空值原樣保留，後面靠 NaN 判斷「對不到」的邏輯才不會被
+    「nan」字串污染。
+    """
+    return s.map(lambda v: v.strip() if isinstance(v, str) else v)
+
+
 def _require(df: pd.DataFrame, columns, what: str, where: str) -> None:
     """缺欄位就直接說缺哪些。
 
@@ -63,6 +74,8 @@ def compare(erp_bytes: bytes, mapping_bytes: bytes, kz_bytes: bytes) -> tuple[by
     _require(df, ["品號", "庫別", "庫別名稱", "庫存數量"], ERP_LABEL, "第 4 列的標題")
 
     df.dropna(subset=["品號"], inplace=True)
+    # 品號尾巴若黏了換行，下面的 endswith／取末碼全會歪掉，先清
+    df["品號"] = _strip_codes(df["品號"])
     # 只留品號含「-」的列：那才是商品，其餘是小計、分隔列之類的雜訊
     df = df[df["品號"].astype(str).str.contains("-")].copy()
 
@@ -80,6 +93,10 @@ def compare(erp_bytes: bytes, mapping_bytes: bytes, kz_bytes: bytes) -> tuple[by
         sheet_name="細項", header=None, usecols=[0, 1],
         names=["CODE_TTB", "CODE_CI"],
     )
+    # 先清空白再過濾：帶換行的 code（如「\n30135」）過不了下面的 regex，
+    # 整列會被當雜訊丟掉，品項就悄悄從比對裡消失
+    mapping["CODE_TTB"] = _strip_codes(mapping["CODE_TTB"])
+    mapping["CODE_CI"] = _strip_codes(mapping["CODE_CI"])
     # 對照表夾雜標題、說明列，只留 code 長得像 code 的
     mapping = mapping[mapping["CODE_TTB"].astype(str).str.match("^[A-Za-z0-9]+$")].copy()
     mapping["CODE_TTB"] = mapping["CODE_TTB"].astype(str)
@@ -108,6 +125,7 @@ def compare(erp_bytes: bytes, mapping_bytes: bytes, kz_bytes: bytes) -> tuple[by
     _require(df_kz, ["CI Code", *KZ_COLUMNS], KZ_LABEL, "「總表」第 2 列的標題")
 
     df_kz = df_kz[["CI Code", *KZ_COLUMNS]].copy()
+    df_kz["CI Code"] = _strip_codes(df_kz["CI Code"])
     df_kz[list(KZ_COLUMNS)] = (
         df_kz[list(KZ_COLUMNS)].apply(pd.to_numeric, errors="coerce").fillna(0)
     )
