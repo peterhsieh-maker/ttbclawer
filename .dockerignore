@@ -6,3 +6,5 @@ Dockerfile
 .dockerignore
 README.md
 Com.exe
+# 真實報表（公司實際庫存數字）。本機若放著這個資料夾，也不能進 image。
+虎航與ERP系統比對/

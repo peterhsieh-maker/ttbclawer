@@ -11,7 +11,7 @@ __pycache__/
 instance/
 *.log
 
-# Com.exe 是建置產物，邏輯已經還原進 com_tool.py，網站不需要它。
+# Com.exe 是建置產物，邏輯已經還原進 compare/com_tool.py，網站不需要它。
 # 30MB 的執行檔進 repo，每次部署都要多拉一份沒人會執行的東西。
 Com.exe
 

@@ -20,7 +20,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.common.exceptions import TimeoutException
 
-from crawler import DETAIL_OPEN_TIMEOUT, DOWNLOAD_TIMEOUT, LoadingListCrawler, RunResult
+from .crawler import DETAIL_OPEN_TIMEOUT, DOWNLOAD_TIMEOUT, LoadingListCrawler, RunResult
 
 SALES_URL = "https://ism.tigerairtw.com/6757admin16888/sales-report"
 

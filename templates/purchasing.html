@@ -36,13 +36,6 @@
     <div class="result" hidden></div>
   </form>
 
-  <div class="note">
-    <ul>
-      <li>輸出三個工作表：<b>ERP庫存</b>、<b>KZ庫存</b>、<b>比對結果</b>。</li>
-      <li>台北 KZ ＝ TPEKSCI ＋ TPEKNCP 兩倉相加。</li>
-      <li>差異 ＝ ERP － KZ，正數代表 ERP 較多；只有單邊有的品項也會列出。</li>
-    </ul>
-  </div>
 </div>
 
 <div class="card">
@@ -68,14 +61,6 @@
     <div class="result" hidden></div>
   </form>
 
-  <div class="note">
-    <ul>
-      <li>輸出三個工作表：<b>ERP庫存</b>、<b>虎航庫存</b>、<b>比對結果</b>。</li>
-      <li>ERP 品號只取三型：末尾 <code>A</code> 或 <code>B</code> 的取前面五碼（<code>08-NM00-00079A</code> → <code>00079</code>）、<code>C</code>＋四碼原樣（<code>05-CI00-C0002</code> → <code>C0002</code>）；其餘略過，<code>B</code> 而品名寫「贈品」的也略過。A／B 轉成同一碼時數量加總。</li>
-      <li>ERP 數量取每個品號的「小計:」列；虎航數量取「期末量」。</li>
-      <li>比對結果只列兩邊都有的品號；差異 ＝ ERP － 虎航，正數代表 ERP 較多，負數以紅字顯示。</li>
-    </ul>
-  </div>
 </div>
 
 <style>

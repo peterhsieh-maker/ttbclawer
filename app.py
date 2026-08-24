@@ -38,12 +38,11 @@ from flask import (
     url_for,
 )
 
-import browser
-import com_tool
-import tiger_tool
-from crawler import LIST_URL, LoginError, MfaRejected
-from sales import default_range as sales_default_range
-from session_manager import SessionManager, State
+from compare import com_tool, tiger_tool
+from scraper import browser
+from scraper.crawler import LIST_URL, LoginError, MfaRejected
+from scraper.sales import default_range as sales_default_range
+from scraper.session_manager import SessionManager, State
 
 app = Flask(__name__)
 

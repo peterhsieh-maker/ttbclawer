@@ -20,9 +20,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
-import browser
-from crawler import LoadingListCrawler, RunResult
-from sales import SalesReportCrawler
+from . import browser
+from .crawler import LoadingListCrawler, RunResult
+from .sales import SalesReportCrawler
 
 
 class State(str, Enum):

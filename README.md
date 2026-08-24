@@ -63,7 +63,7 @@
 
 ## 採購物流部：虎航海關報表 vs ERP 庫存比對
 
-同一頁 `/purchasing` 往下捲的第二個區塊，邏輯在 `tiger_tool.py`。上傳兩個檔、
+同一頁 `/purchasing` 往下捲的第二個區塊，邏輯在 `compare/tiger_tool.py`。上傳兩個檔、
 算完直接下載 `虎航ERP比對.xlsx`，同樣全程在記憶體裡不留檔。
 
 | 上傳 | 讀什麼 |
@@ -105,20 +105,23 @@ ERP 數量取「小計:」那一列（一個品號可能有華膳-IT、高廚-IT
 
 ## 檔案
 
+依「爬蟲」與「比對工具」分成兩個資料夾，入口的 `app.py` 留在根目錄
+（gunicorn 的 `app:app` 跟 Zeabur 的自動偵測都認這個位置）：
+
 | 檔案 | 做什麼 |
 | --- | --- |
 | `app.py` | Flask 路由、背景任務、打包與檔案下載 |
-| `com_tool.py` | 採購物流部的 CI／KZ 庫存比對（原 `Com.exe` 的邏輯） |
-| `tiger_tool.py` | 採購物流部的虎航海關報表 vs ERP 庫存比對 |
-| `session_manager.py` | 跨 request 保管瀏覽器、同時人數上限、逾時回收 |
-| `crawler.py` | 登入流程 ＋ 裝載表爬蟲（改寫自單機版 `download_pdf.py`） |
-| `sales.py` | 銷售詳情報表（繼承 `crawler.py` 的登入與日期欄位操作） |
-| `browser.py` | headless Chrome 設定、各帳號的持久 profile |
+| `compare/com_tool.py` | 採購物流部的 CI／KZ 庫存比對（原 `Com.exe` 的邏輯） |
+| `compare/tiger_tool.py` | 採購物流部的虎航海關報表 vs ERP 庫存比對 |
+| `scraper/session_manager.py` | 跨 request 保管瀏覽器、同時人數上限、逾時回收 |
+| `scraper/crawler.py` | 登入流程 ＋ 裝載表爬蟲（改寫自單機版 `download_pdf.py`） |
+| `scraper/sales.py` | 銷售詳情報表（繼承 `crawler.py` 的登入與日期欄位操作） |
+| `scraper/browser.py` | headless Chrome 設定、各帳號的持久 profile |
 | `templates/` | 首頁、等待、驗證碼、進度、檔案清單、出錯現場、採購物流部 |
 
 ## 銷售詳情報表的選擇器還沒實地確認
 
-那個頁面需要登入才看得到，開發時沒有實際跑過，所以 `sales.py` 的選擇器是
+那個頁面需要登入才看得到，開發時沒有實際跑過，所以 `scraper/sales.py` 的選擇器是
 依據「它跟裝載表頁是同一套 Quasar 應用」推測的 —— 用形狀而不是死字串：
 日期欄位靠「有日曆 icon 的 q-field」找、按鈕靠文字關鍵字（下載／匯出／
 Export…）找。
@@ -166,7 +169,7 @@ python app.py
 `threaded=True`），不是 gunicorn — gunicorn 不支援 Windows。
 
 本機會用你電腦上已安裝的 Chrome，selenium 4 的 Selenium Manager 會自動處理驅動。
-想看瀏覽器實際在做什麼，把 `browser.py` 裡的 `--headless=new` 那行註解掉。
+想看瀏覽器實際在做什麼，把 `scraper/browser.py` 裡的 `--headless=new` 那行註解掉。
 
 ## 部署到 Zeabur
 
