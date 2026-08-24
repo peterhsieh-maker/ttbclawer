@@ -6,3 +6,6 @@ selenium>=4.20
 # 目前驗證過的組合是 pandas 3.0.5 + openpyxl 3.1.5。
 pandas>=2.2,<3.1
 openpyxl>=3.1,<4
+# 虎航海關報表是舊版 .xls（BIFF），openpyxl 讀不了，pandas 會自動轉交 xlrd。
+# xlrd 2.x 刻意只支援 .xls，正好。
+xlrd>=2.0,<3

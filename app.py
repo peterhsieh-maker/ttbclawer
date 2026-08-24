@@ -40,6 +40,7 @@ from flask import (
 
 import browser
 import com_tool
+import tiger_tool
 from crawler import LIST_URL, LoginError, MfaRejected
 from sales import default_range as sales_default_range
 from session_manager import SessionManager, State
@@ -555,13 +556,20 @@ def _run_job(sess) -> None:
 # ---------- 採購物流部 ----------
 #
 # 跟上面的爬蟲流程沒有交集：不開瀏覽器、不用登入、也不佔 SessionManager 的名額。
-# 三個檔案上傳進來、算完直接回傳，全程在記憶體裡，伺服器不留任何檔案。
+# 檔案上傳進來、算完直接回傳，全程在記憶體裡，伺服器不留任何檔案。
+# 兩個比對（華航 CI/KZ、虎航海關）同一頁、同一套流程，只差在收幾個檔、呼叫誰。
 
 COM_FIELDS = (
     ("erp", com_tool.ERP_LABEL),
     ("mapping", com_tool.MAP_LABEL),
     ("kz", com_tool.KZ_LABEL),
 )
+TIGER_FIELDS = (
+    ("erp", tiger_tool.ERP_LABEL),
+    ("tiger", tiger_tool.TIGER_LABEL),
+)
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _com_error(message: str, status: int = 400):
@@ -572,6 +580,36 @@ def _com_error(message: str, status: int = 400):
     return redirect(url_for("purchasing"))
 
 
+def _run_compare(fields, compare, input_error, output_name: str, what: str):
+    """收齊上傳檔、跑比對、把 xlsx 當附件回傳。"""
+    uploads = []
+    for field, label in fields:
+        f = request.files.get(field)
+        if f is None or not f.filename:
+            return _com_error(f"請選擇「{label}」")
+        uploads.append(f.read())
+
+    try:
+        content, rows = compare(*uploads)
+    except input_error as e:
+        return _com_error(str(e))
+    except Exception as e:
+        # 欄位齊全但內容不對（例如庫存數量欄混進文字）會走到這裡。堆疊留在
+        # 伺服器 log，使用者只會看到型別和訊息 —— 足夠回報，又不外洩路徑。
+        app.logger.exception("%s 比對失敗", what)
+        return _com_error(f"計算時發生非預期錯誤：{type(e).__name__}: {e}")
+
+    resp = send_file(
+        io.BytesIO(content),
+        as_attachment=True,
+        download_name=output_name,
+        mimetype=XLSX_MIME,
+    )
+    # 下載本身不會告訴前端算了幾筆，靠這個 header 帶回去顯示
+    resp.headers["X-Row-Count"] = str(rows)
+    return resp
+
+
 @app.route("/purchasing")
 def purchasing():
     return render_template("purchasing.html")
@@ -579,32 +617,16 @@ def purchasing():
 
 @app.route("/purchasing/compare", methods=["POST"])
 def purchasing_compare():
-    uploads = []
-    for field, label in COM_FIELDS:
-        f = request.files.get(field)
-        if f is None or not f.filename:
-            return _com_error(f"請選擇「{label}」")
-        uploads.append(f.read())
-
-    try:
-        content, rows = com_tool.compare(*uploads)
-    except com_tool.ComInputError as e:
-        return _com_error(str(e))
-    except Exception as e:
-        # 欄位齊全但內容不對（例如庫存數量欄混進文字）會走到這裡。堆疊留在
-        # 伺服器 log，使用者只會看到型別和訊息 —— 足夠回報，又不外洩路徑。
-        app.logger.exception("CI/KZ 比對失敗")
-        return _com_error(f"計算時發生非預期錯誤：{type(e).__name__}: {e}")
-
-    resp = send_file(
-        io.BytesIO(content),
-        as_attachment=True,
-        download_name=com_tool.OUTPUT_NAME,
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    return _run_compare(
+        COM_FIELDS, com_tool.compare, com_tool.ComInputError, com_tool.OUTPUT_NAME, "CI/KZ"
     )
-    # 下載本身不會告訴前端算了幾筆，靠這個 header 帶回去顯示
-    resp.headers["X-Row-Count"] = str(rows)
-    return resp
+
+
+@app.route("/purchasing/tiger", methods=["POST"])
+def purchasing_tiger():
+    return _run_compare(
+        TIGER_FIELDS, tiger_tool.compare, tiger_tool.TigerInputError, tiger_tool.OUTPUT_NAME, "虎航海關"
+    )
 
 
 @app.errorhandler(413)

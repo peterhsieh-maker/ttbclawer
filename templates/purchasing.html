@@ -10,32 +10,31 @@
   <h1>華航 CI／KZ 庫存比對</h1>
   <p class="sub">把三份報表拖進下面的框（或點擊選擇），算完會直接下載 <code>CI_KZ比對.xlsx</code>。</p>
 
-  <form id="com-form">
-    <label for="erp">1. ERP 庫存表</label>
+  <form class="compare" data-url="{{ url_for('purchasing_compare') }}" data-filename="CI_KZ比對.xlsx">
+    <label for="ci-erp">1. ERP 庫存表</label>
     <div class="dropzone">
-      <input type="file" id="erp" name="erp" accept=".xlsx,.xlsm,.xls" required>
+      <input type="file" id="ci-erp" name="erp" accept=".xlsx,.xlsm,.xls" required>
       <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
     </div>
     <p class="hint">原本的 <code>ERP.XLSX</code>。欄位名稱在第 4 列，需要有 品號、庫別、庫別名稱、庫存數量。</p>
 
-    <label for="mapping">2. TTB code &amp; CI code 對照表格</label>
+    <label for="ci-mapping">2. TTB code &amp; CI code 對照表格</label>
     <div class="dropzone">
-      <input type="file" id="mapping" name="mapping" accept=".xlsx,.xlsm,.xls" required>
+      <input type="file" id="ci-mapping" name="mapping" accept=".xlsx,.xlsm,.xls" required>
       <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
     </div>
     <p class="hint">要有「細項」工作表，第一欄 TTB code、第二欄 CI code。</p>
 
-    <label for="kz">3. 華航庫存</label>
+    <label for="ci-kz">3. 華航庫存</label>
     <div class="dropzone">
-      <input type="file" id="kz" name="kz" accept=".xlsx,.xlsm,.xls" required>
+      <input type="file" id="ci-kz" name="kz" accept=".xlsx,.xlsm,.xls" required>
       <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
     </div>
     <p class="hint">要有「總表」工作表，欄位名稱在第 2 列，需要有 CI Code 與 TPEKSCI／TPEKNCP／TSAKNCI／KHHKNCI／RMQKNCI。</p>
 
-    <button type="submit" id="com-btn">開始比對</button>
+    <button type="submit">開始比對</button>
+    <div class="result" hidden></div>
   </form>
-
-  <div class="result" id="com-result" hidden></div>
 
   <div class="note">
     <ul>
@@ -46,7 +45,42 @@
   </div>
 </div>
 
+<div class="card">
+  <h1>虎航海關報表 vs ERP 庫存比對</h1>
+  <p class="sub">把兩份報表拖進下面的框（或點擊選擇），算完會直接下載 <code>虎航ERP比對.xlsx</code>。</p>
+
+  <form class="compare" data-url="{{ url_for('purchasing_tiger') }}" data-filename="虎航ERP比對.xlsx">
+    <label for="tiger-erp">1. ERP 庫存表</label>
+    <div class="dropzone">
+      <input type="file" id="tiger-erp" name="erp" accept=".xlsx,.xlsm,.xls" required>
+      <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
+    </div>
+    <p class="hint">庫存明細表（如 <code>ERP0731.XLSX</code>），需要有 品號、品名、庫別、庫存數量，每個品號底下要有「小計:」列。</p>
+
+    <label for="tiger-tiger">2. 虎航海關報表</label>
+    <div class="dropzone">
+      <input type="file" id="tiger-tiger" name="tiger" accept=".xlsx,.xlsm,.xls" required>
+      <span class="dz-text">拖曳檔案到這裡，或點擊選擇</span>
+    </div>
+    <p class="hint">原本的 <code>.xls</code> 直接上傳即可，需要有 物料代碼、品名、期末量。</p>
+
+    <button type="submit">開始比對</button>
+    <div class="result" hidden></div>
+  </form>
+
+  <div class="note">
+    <ul>
+      <li>輸出三個工作表：<b>ERP庫存</b>、<b>虎航庫存</b>、<b>比對結果</b>。</li>
+      <li>ERP 品號只取兩型：末尾 <code>A</code> 的取 A 前面五碼（<code>08-NM00-00079A</code> → <code>00079</code>）、<code>C</code>＋四碼原樣（<code>05-CI00-C0002</code> → <code>C0002</code>）；其餘略過。</li>
+      <li>ERP 數量取每個品號的「小計:」列；虎航數量取「期末量」。</li>
+      <li>比對結果只列兩邊都有的品號；差異 ＝ ERP － 虎航，正數代表 ERP 較多。</li>
+    </ul>
+  </div>
+</div>
+
 <style>
+  .card + .card { margin-top: 24px; }
+
   /* 拖曳區的原生 file input 以透明狀態撐滿整塊：拖放和點擊都直接落在
      原生元件上（瀏覽器本來就接受把檔案拖到 file input），required 驗證
      也照常運作 —— 不能改用 display:none，隱藏的必填欄位驗證會靜默失敗。 */
@@ -89,16 +123,6 @@
 
 <script>
 (function () {
-  const form = document.getElementById('com-form');
-  const btn = document.getElementById('com-btn');
-  const box = document.getElementById('com-result');
-
-  function show(message, bad) {
-    box.textContent = message;
-    box.classList.toggle('bad', !!bad);
-    box.hidden = false;
-  }
-
   // 拖放本身是原生行為（input 撐滿整個 dropzone），這裡只管畫面：
   // 拖過去時高亮、選好後把提示文字換成檔名。
   document.querySelectorAll('.dropzone').forEach(function (zone) {
@@ -127,48 +151,61 @@
     });
   });
 
-  form.addEventListener('submit', async function (e) {
-    // 不走一般表單送出：結果是一個檔案，頁面不會換頁，按鈕就會一直卡在
-    // 「計算中」。改用 fetch 才有辦法在下載結束後把畫面收回來。
-    e.preventDefault();
-    box.hidden = true;
-    btn.disabled = true;
-    btn.textContent = '計算中 ...';
+  // 兩個比對表單走同一套：送哪個網址、存成什麼檔名寫在 form 的 data-* 上。
+  document.querySelectorAll('form.compare').forEach(function (form) {
+    const btn = form.querySelector('button[type=submit]');
+    const box = form.querySelector('.result');
+    const idle = btn.textContent;
 
-    try {
-      const resp = await fetch("{{ url_for('purchasing_compare') }}", {
-        method: 'POST',
-        headers: { 'Accept': 'application/json' },
-        body: new FormData(form),
-      });
-
-      if (!resp.ok) {
-        let msg = '伺服器回應 ' + resp.status;
-        try {
-          const j = await resp.json();
-          if (j && j.error) msg = j.error;
-        } catch (err) { /* 非 JSON 的錯誤頁，就用上面的狀態碼 */ }
-        show(msg, true);
-        return;
-      }
-
-      const rows = resp.headers.get('X-Row-Count');
-      const url = URL.createObjectURL(await resp.blob());
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'CI_KZ比對.xlsx';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      // 馬上 revoke 的話，部分瀏覽器還沒開始寫檔就被抽掉來源，下載會失敗
-      setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
-      show('完成，共 ' + rows + ' 筆，檔案已開始下載。', false);
-    } catch (err) {
-      show('連線中斷：' + err, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '開始比對';
+    function show(message, bad) {
+      box.textContent = message;
+      box.classList.toggle('bad', !!bad);
+      box.hidden = false;
     }
+
+    form.addEventListener('submit', async function (e) {
+      // 不走一般表單送出：結果是一個檔案，頁面不會換頁，按鈕就會一直卡在
+      // 「計算中」。改用 fetch 才有辦法在下載結束後把畫面收回來。
+      e.preventDefault();
+      box.hidden = true;
+      btn.disabled = true;
+      btn.textContent = '計算中 ...';
+
+      try {
+        const resp = await fetch(form.dataset.url, {
+          method: 'POST',
+          headers: { 'Accept': 'application/json' },
+          body: new FormData(form),
+        });
+
+        if (!resp.ok) {
+          let msg = '伺服器回應 ' + resp.status;
+          try {
+            const j = await resp.json();
+            if (j && j.error) msg = j.error;
+          } catch (err) { /* 非 JSON 的錯誤頁，就用上面的狀態碼 */ }
+          show(msg, true);
+          return;
+        }
+
+        const rows = resp.headers.get('X-Row-Count');
+        const url = URL.createObjectURL(await resp.blob());
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = form.dataset.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        // 馬上 revoke 的話，部分瀏覽器還沒開始寫檔就被抽掉來源，下載會失敗
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+        show('完成，共 ' + rows + ' 筆，檔案已開始下載。', false);
+      } catch (err) {
+        show('連線中斷：' + err, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = idle;
+      }
+    });
   });
 })();
 </script>
