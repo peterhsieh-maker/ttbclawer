@@ -18,10 +18,14 @@ import io
 import re
 
 import pandas as pd
+from openpyxl.styles import Font
 
 ERP_LABEL = "ERP 庫存表"
 TIGER_LABEL = "虎航海關報表"
 OUTPUT_NAME = "虎航ERP比對.xlsx"
+DIFF_COLUMN = "差異(ERP－虎航)"
+
+RED = Font(color="FFFF0000")
 
 ERP_COLUMNS = ("品號", "品名", "庫別", "庫存數量")
 TIGER_COLUMNS = ("物料代碼", "品名", "期末量")
@@ -189,9 +193,9 @@ def compare(erp_bytes: bytes, tiger_bytes: bytes) -> tuple[bytes, int]:
 
     # inner join：只列兩邊都有的品項（這是使用者定的範圍）
     result = erp_sum.merge(tiger_sum, left_on="品號", right_on="物料代碼", how="inner")
-    result["差異(ERP－虎航)"] = result["ERP庫存"] - result["虎航庫存"]
+    result[DIFF_COLUMN] = result["ERP庫存"] - result["虎航庫存"]
     result = (
-        result[["品號", "品名", "ERP庫存", "虎航庫存", "差異(ERP－虎航)"]]
+        result[["品號", "品名", "ERP庫存", "虎航庫存", DIFF_COLUMN]]
         .sort_values("品號")
         .reset_index(drop=True)
     )
@@ -201,5 +205,18 @@ def compare(erp_bytes: bytes, tiger_bytes: bytes) -> tuple[bytes, int]:
         erp.to_excel(writer, sheet_name="ERP庫存", index=False)
         tiger.to_excel(writer, sheet_name="虎航庫存", index=False)
         result.to_excel(writer, sheet_name="比對結果", index=False)
+        _paint_negative(writer.sheets["比對結果"], result.columns.get_loc(DIFF_COLUMN) + 1)
 
     return buf.getvalue(), len(result)
+
+
+def _paint_negative(ws, column: int) -> None:
+    """差異欄小於 0 的儲存格字體改紅色（ERP 比虎航少的，一眼就要看到）。
+
+    第 1 列是標題，資料從第 2 列起。用字體顏色而不是數字格式的 [Red]：
+    使用者要的是「字是紅的」，字體顏色在任何 Excel／試算表軟體開起來都一樣。
+    """
+    for row in range(2, ws.max_row + 1):
+        cell = ws.cell(row=row, column=column)
+        if isinstance(cell.value, (int, float)) and cell.value < 0:
+            cell.font = RED
