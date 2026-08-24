@@ -2,10 +2,13 @@
 
 兩份報表上傳進來、在記憶體裡算完直接回傳 xlsx，伺服器不留檔（跟 com_tool 一樣）。
 
-ERP 的品號要先換成虎航那邊的「物料代碼」才對得起來，規則只有兩種：
+ERP 的品號要先換成虎航那邊的「物料代碼」才對得起來，規則有三種：
     末尾是 A  → A 前面那五碼          08-NM00-00079A → 00079（前導 0 要保住）
+    末尾是 B  → B 前面那五碼          02-MT00-10356B → 10356，但品名寫「贈品」的不算
     末尾 C+四碼 → 原樣                05-CI00-C0002  → C0002
-其餘（B 字尾、F0042 之類的雜項）不在比對範圍，直接略過。
+其餘（F0042 之類的雜項）不在比對範圍，直接略過。
+A 跟 B 是同一品項的兩個批次（10356A＋10356B 才等於虎航的 10356），轉成同一碼後
+在比對時加總。
 
 數量取 ERP 報表裡每個品號底下的「小計:」列 —— 一個品號可能有兩列庫別
 （華膳-IT、高廚-IT），小計才是加總後的數。
@@ -79,11 +82,14 @@ def _material_code(v) -> str | None:
     return str(v).strip() or None
 
 
-def _ttb_code(code: str) -> str | None:
-    """ERP 品號 → 虎航物料代碼；不屬於 A／C 兩型的回 None。"""
+def _ttb_code(code: str, name) -> str | None:
+    """ERP 品號 → 虎航物料代碼；不屬於 A／B／C 三型的回 None。"""
     tail = code.rsplit("-", 1)[-1]
     if code.endswith("A"):
         return code[-6:-1]
+    if code.endswith("B"):
+        # 贈品（品名裡就這樣寫）不在海關報表裡，算進去只會製造假差異
+        return None if "贈品" in str(name) else code[-6:-1]
     if re.fullmatch(r"C\d{4}", tail):
         return tail
     return None
@@ -104,7 +110,7 @@ def _to_int(s: pd.Series, what: str, column: str) -> pd.Series:
 
 
 def load_erp(data: bytes) -> pd.DataFrame:
-    """回傳欄位：品號（轉換後）、原品號、品名、庫存數量。只含 A／C 兩型。"""
+    """回傳欄位：品號（轉換後）、原品號、品名、庫存數量。只含 A／B／C 三型。"""
     df = _locate_header(_read(data, ERP_LABEL), ERP_COLUMNS, ERP_LABEL)
 
     df["品號"] = df["品號"].map(_clean_text)
@@ -139,7 +145,9 @@ def load_erp(data: bytes) -> pd.DataFrame:
 
     out = pd.DataFrame(
         {
-            "品號": subtotals["品號"].map(_ttb_code),
+            "品號": [
+                _ttb_code(c, n) for c, n in zip(subtotals["品號"], subtotals["品名"])
+            ],
             "原品號": subtotals["品號"],
             "品名": subtotals["品名"],
             "庫存數量": subtotals["庫存數量"],
@@ -168,9 +176,8 @@ def compare(erp_bytes: bytes, tiger_bytes: bytes) -> tuple[bytes, int]:
     erp = load_erp(erp_bytes)
     tiger = load_tiger(tiger_bytes)
 
-    # 同一個物料代碼在單邊出現不只一次時（目前沒有，但 A 型的轉換規則理論上
-    # 允許兩個不同品號對到同一碼），數量相加、品名取第一個 —— 比對的單位是
-    # 物料代碼，加總才是那個代碼真正的庫存。
+    # 同一個物料代碼在單邊出現不只一次時（10356A 與 10356B 就是），數量相加、
+    # 品名取第一個 —— 比對的單位是物料代碼，加總才是那個代碼真正的庫存。
     erp_sum = (
         erp.groupby("品號", sort=False)
         .agg(品名=("品名", "first"), ERP庫存=("庫存數量", "sum"))
