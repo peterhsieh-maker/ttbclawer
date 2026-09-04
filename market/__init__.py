@@ -28,6 +28,10 @@ class Source:
     columns: tuple           # xlsx 的欄位順序
     numeric: tuple           # 這幾欄要寫成數值（見 base.to_xlsx）
     crawl: Callable          # crawl(rep) -> list[dict]
+    # 網站上要不要出現。新光三越會擋雲端機房的 IP（見 README），線上那顆
+    # 按鈕永遠是 403 —— 留著只是給人按了失望，所以從網站拿掉。爬蟲本身
+    # 完好，本機執行版照跑；哪天對方不擋了，把這裡改回 True 就回來。
+    web: bool = True
 
 
 SOURCES: dict[str, Source] = {
@@ -41,6 +45,7 @@ SOURCES: dict[str, Source] = {
             columns=PRODUCT_COLUMNS,
             numeric=("price",),
             crawl=skm.crawl,
+            web=False,   # 雲端 IP 被擋，只能在本機跑
         ),
         Source(
             key="everrich",
@@ -72,6 +77,9 @@ SOURCES: dict[str, Source] = {
     )
 }
 
+# 網站上看得到、按得動的（新光不在裡面）
+WEB_KEYS = tuple(k for k, s in SOURCES.items() if s.web)
+# 全部，包含只能在本機跑的。market/local.py 與連線診斷用這個。
 ALL_KEYS = tuple(SOURCES)
 
 
@@ -101,6 +109,7 @@ ANALYSIS_PROMPT = """請根據我給你 長榮 星宇 新光 跟 昇恆昌 的�
 __all__ = [
     "ALL_KEYS",
     "ANALYSIS_PROMPT",
+    "WEB_KEYS",
     "PRODUCT_COLUMNS",
     "SOURCES",
     "STARLUX_COLUMNS",

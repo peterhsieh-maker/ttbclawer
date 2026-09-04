@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """在自己的電腦上跑同業比價爬蟲，產出跟網站上一模一樣的檔案。
 
-存在的理由只有一個：新光三越會擋雲端機房的 IP（見 README），線上那顆
-按鈕對它永遠是 403，但從公司網路跑就完全正常 —— 同一支解析程式、同樣
-四種 header 組合，實測都是 200。
+存在的理由只有一個：新光三越會擋雲端機房的 IP（見 README），所以它已經
+從網站上拿掉了 —— 但從公司網路跑完全正常，同一支解析程式、同樣四種
+header 組合，實測都是 200。**新光現在只有這條路可以抓。**
 
 用的是 market/ 底下同一批爬蟲與同一套 xlsx 輸出，不是另外寫一份，所以
 不會出現「網站抓的跟本機抓的不一樣」這種事。
@@ -23,7 +23,7 @@ import time
 from datetime import date
 from pathlib import Path
 
-from . import ALL_KEYS, SOURCES, Reporter, output_name, to_xlsx
+from . import ALL_KEYS, SOURCES, WEB_KEYS, Reporter, output_name, to_xlsx
 from .jobs import SourceState
 
 
@@ -107,9 +107,11 @@ def main(argv=None) -> int:
         prog="python -m market.local",
         description="在本機跑同業比價爬蟲，產出跟網站上一樣的 xlsx。",
     )
+    local_only = [k for k in ALL_KEYS if k not in WEB_KEYS]
     parser.add_argument(
         "sources", nargs="*",
-        help=f"要跑哪幾站，可多選：{'、'.join(ALL_KEYS)}。不指定就全部跑。",
+        help=(f"要跑哪幾站，可多選：{'、'.join(ALL_KEYS)}。不指定就全部跑。"
+              + (f"（{'、'.join(local_only)} 只能在本機跑）" if local_only else "")),
     )
     parser.add_argument("-o", "--outdir", default=".", help="輸出資料夾（預設為目前位置）")
     args = parser.parse_args(argv)

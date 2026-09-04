@@ -40,7 +40,7 @@ from flask import (
 )
 
 from compare import com_tool, tiger_tool
-from market import ALL_KEYS, ANALYSIS_PROMPT, SOURCES
+from market import ANALYSIS_PROMPT, SOURCES, WEB_KEYS
 from market import diag as market_diag
 from market.jobs import MarketJobManager
 from scraper import browser
@@ -651,7 +651,7 @@ def market():
     job = market_jobs.get(session.get("market_jid"))
     return render_template(
         "market.html",
-        sources=[SOURCES[k] for k in ALL_KEYS],
+        sources=[SOURCES[k] for k in WEB_KEYS],
         active_jid=job.jid if job else "",
         prompt=ANALYSIS_PROMPT,
     )
@@ -663,8 +663,9 @@ def market_start():
     wanted = data.get("sources")
     if not isinstance(wanted, list):
         return jsonify({"error": "參數格式不正確"}), 400
-    # 照 ALL_KEYS 過一遍：同時完成「擋掉不認識的值」與「固定執行順序」
-    keys = [k for k in ALL_KEYS if k in wanted]
+    # 照 WEB_KEYS 過一遍：同時完成「擋掉不認識的值」與「固定執行順序」。
+    # 只能在本機跑的來源（新光）不在裡面，從這裡送進來也會被濾掉。
+    keys = [k for k in WEB_KEYS if k in wanted]
     if not keys:
         return jsonify({"error": "請至少選一個來源"}), 400
 
