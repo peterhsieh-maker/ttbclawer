@@ -39,6 +39,8 @@ from flask import (
 )
 
 from compare import com_tool, tiger_tool
+from market import ALL_KEYS, ANALYSIS_PROMPT, SOURCES, output_name
+from market.jobs import MarketJobManager
 from scraper import browser
 from scraper.crawler import LIST_URL, LoginError, MfaRejected
 from scraper.sales import default_range as sales_default_range
@@ -629,6 +631,97 @@ def purchasing_compare():
 def purchasing_tiger():
     return _run_compare(
         TIGER_FIELDS, tiger_tool.compare, tiger_tool.TigerInputError, tiger_tool.OUTPUT_NAME, "虎航海關"
+    )
+
+
+# ---------- 同業比價 ----------
+#
+# 跟上面兩塊都沒有交集：不開瀏覽器、不用登入、也不佔 SessionManager 的名額。
+# 但跟比對工具不同的是它要跑好幾分鐘，所以得像爬蟲那樣丟背景執行緒 + 輪詢進度。
+# 結果（xlsx／zip）全部放在記憶體裡，跟比對工具一樣伺服器不留檔。
+
+market_jobs = MarketJobManager()
+
+
+@app.route("/market")
+def market():
+    # 重新整理或關掉分頁再回來時，接回還在跑的那份工作
+    job = market_jobs.get(session.get("market_jid"))
+    sources = [SOURCES[k] for k in ALL_KEYS]
+    return render_template(
+        "market.html",
+        sources=sources,
+        # 說明文字裡那個「長榮_0904.xlsx」的例子，跟著今天的日期走
+        example_name=output_name(SOURCES["eva"]),
+        active_jid=job.jid if job else "",
+        prompt=ANALYSIS_PROMPT,
+    )
+
+
+@app.route("/market/start", methods=["POST"])
+def market_start():
+    data = request.get_json(silent=True) or {}
+    wanted = data.get("sources")
+    if not isinstance(wanted, list):
+        return jsonify({"error": "參數格式不正確"}), 400
+    # 照 ALL_KEYS 過一遍：同時完成「擋掉不認識的值」與「固定執行順序」
+    keys = [k for k in ALL_KEYS if k in wanted]
+    if not keys:
+        return jsonify({"error": "請至少選一個來源"}), 400
+
+    try:
+        job = market_jobs.create(keys)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 409
+
+    session["market_jid"] = job.jid
+    return jsonify({"jid": job.jid})
+
+
+@app.route("/market/status/<jid>")
+def market_status(jid: str):
+    job = market_jobs.get(jid)
+    if job is None:
+        return jsonify({"state": "expired", "error": "這份爬取已經過期或不存在"}), 410
+    return jsonify(job.snapshot())
+
+
+@app.route("/market/stop/<jid>", methods=["POST"])
+def market_stop(jid: str):
+    market_jobs.stop(jid)
+    return jsonify({"ok": True})
+
+
+@app.route("/market/file/<jid>/<path:name>")
+def market_file(jid: str, name: str):
+    """下載某一個 xlsx。
+
+    檔案是記憶體裡的一個 dict，這裡只做鍵值查詢、從頭到尾不碰檔案系統，
+    所以檔名就算被塞了 ../.. 也只會查無此鍵回 404。
+    """
+    job = market_jobs.get(jid)
+    if job is None:
+        abort(410)
+    content = job.get_file(name)
+    if content is None:
+        abort(404)
+    return send_file(
+        io.BytesIO(content), as_attachment=True, download_name=name, mimetype=XLSX_MIME
+    )
+
+
+@app.route("/market/zip/<jid>")
+def market_zip(jid: str):
+    job = market_jobs.get(jid)
+    if job is None:
+        abort(410)
+    if not job.zip_bytes:
+        abort(404)
+    return send_file(
+        io.BytesIO(job.zip_bytes),
+        as_attachment=True,
+        download_name=job.zip_name,
+        mimetype="application/zip",
     )
 
 

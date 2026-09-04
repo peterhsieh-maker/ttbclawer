@@ -1,0 +1,378 @@
+{% extends "base.html" %}
+{% block title %}同業比價{% endblock %}
+{% block body %}
+<nav class="nav">
+  <a href="{{ url_for('index') }}">虎航報表下載</a>
+  <a href="{{ url_for('purchasing') }}">採購物流部</a>
+  <span class="here">同業比價</span>
+</nav>
+
+<div class="card">
+  <h1>同業比價爬蟲</h1>
+  <p class="sub">
+    按下按鈕就開始抓對方網站上的商品與價格，跑完直接下載
+    <code>{{ example_name }}</code>。整批要跑好幾分鐘，請保持此分頁開啟。
+  </p>
+
+  <div class="srclist">
+    {% for s in sources %}
+      <div class="src" data-key="{{ s.key }}">
+        <div class="src-head">
+          <div class="src-id">
+            <span class="src-name">{{ s.label }}</span>
+            <span class="src-note">{{ s.note }}</span>
+          </div>
+          <div class="src-right">
+            <span class="chip" hidden></span>
+            <button type="button" class="run ghost" data-key="{{ s.key }}">開始爬取</button>
+          </div>
+        </div>
+        <div class="src-prog" hidden>
+          <div class="bar"><div class="bar-fill"></div></div>
+          <div class="src-stat"></div>
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+
+  <button type="button" id="run-all">全部一起跑</button>
+
+  <div id="panel" hidden>
+    <div id="notice" class="notice" hidden></div>
+    <pre id="log" class="log">連線中 ...</pre>
+
+    <div id="downloads" class="downloads" hidden></div>
+
+    <button type="button" id="stop-btn" class="ghost" hidden>停止</button>
+  </div>
+</div>
+
+<div class="card">
+  <details id="prompt-box">
+    <summary>分析用 Prompt<span class="hintlet">　點開複製</span></summary>
+    <pre id="prompt-text">{{ prompt }}</pre>
+    <button type="button" id="copy-btn" class="ghost">複製 Prompt</button>
+  </details>
+</div>
+
+<style>
+  .card + .card { margin-top: 24px; }
+  code { padding: 1px 5px; border-radius: 4px; background: #eef1f4; font-size: 12.5px; }
+
+  .srclist { border-top: 1px solid var(--line); }
+  .src { padding: 14px 2px; border-bottom: 1px solid var(--line); }
+  .src-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .src-id { min-width: 0; }
+  .src-name { font-weight: 600; font-size: 15px; }
+  .src-note { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .src-right { display: flex; align-items: center; gap: 10px; flex: none; }
+  .src .run { margin: 0; width: auto; padding: 8px 16px; font-size: 13px; }
+
+  .chip {
+    padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
+    background: #e7ebf0; color: var(--muted);
+  }
+  .chip[hidden] { display: none; }
+  .chip.running { background: #e8f1fb; color: var(--brand); }
+  .chip.done { background: #ecfdf3; color: #05603a; }
+  .chip.error { background: var(--danger-bg); color: var(--danger); }
+
+  .src-prog { margin-top: 10px; }
+  .src-prog[hidden] { display: none; }
+  .bar { height: 7px; border-radius: 4px; background: #e3e8ee; overflow: hidden; }
+  .bar-fill {
+    height: 100%; width: 0; border-radius: 4px;
+    background: var(--brand); transition: width .4s ease;
+  }
+  .bar-fill.done { background: #067647; }
+  .bar-fill.bad { background: var(--danger); }
+  .src-stat {
+    margin-top: 5px; color: var(--muted); font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  #run-all { margin-top: 20px; }
+
+  #panel { margin-top: 24px; }
+  #panel[hidden] { display: none; }
+  .notice {
+    margin-bottom: 16px; padding: 12px 14px; border-radius: 6px; font-size: 14px;
+    border: 1px solid #bcd9f5; background: #eef6ff;
+  }
+  .notice[hidden] { display: none; }
+  .notice.bad { border-color: #fecdca; background: var(--danger-bg); color: var(--danger); }
+  .notice.good { border-color: #a6e0bd; background: #ecfdf3; color: #05603a; }
+
+  .log {
+    margin: 0; max-height: 300px; overflow-y: auto; padding: 14px;
+    background: #0f1b26; color: #d6e2ee; border-radius: 6px;
+    font: 13px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    white-space: pre-wrap; word-break: break-all;
+  }
+
+  .downloads { margin-top: 18px; }
+  .downloads[hidden] { display: none; }
+  .downloads a {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 11px 14px; margin-bottom: 8px;
+    border: 1px solid var(--line); border-radius: 8px;
+    color: var(--brand); text-decoration: none; font-size: 14px; font-weight: 600;
+    transition: background .15s, border-color .15s;
+  }
+  .downloads a:hover { background: #f4f8fc; border-color: var(--brand); }
+  .downloads a .size { color: var(--muted); font-size: 12px; font-weight: 400; }
+  #stop-btn { margin-top: 16px; }
+
+  #prompt-box summary {
+    cursor: pointer; font-weight: 600; font-size: 15px;
+    padding: 2px 0; list-style-position: outside;
+  }
+  #prompt-box summary::marker { color: var(--muted); }
+  .hintlet { color: var(--muted); font-weight: 400; font-size: 13px; }
+  #prompt-text {
+    margin: 16px 0 0; padding: 14px; max-height: 340px; overflow: auto;
+    background: #f7f9fb; border: 1px solid var(--line); border-radius: 6px;
+    font: 13px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    color: var(--ink); white-space: pre-wrap; word-break: break-word;
+  }
+  #copy-btn { margin-top: 14px; }
+</style>
+
+<script>
+(function () {
+  const ALL_KEYS = {{ sources | map(attribute='key') | list | tojson }};
+  // jid 要嵌進網址，用 __JID__ 佔位再換掉，才不必在 JS 裡自己拼路徑
+  const STATUS_URL = {{ url_for('market_status', jid='__JID__') | tojson }};
+  const STOP_URL = {{ url_for('market_stop', jid='__JID__') | tojson }};
+  const FILE_URL = {{ url_for('market_file', jid='__JID__', name='__NAME__') | tojson }};
+  const ZIP_URL = {{ url_for('market_zip', jid='__JID__') | tojson }};
+  const START_URL = {{ url_for('market_start') | tojson }};
+
+  const panel = document.getElementById('panel');
+  const logEl = document.getElementById('log');
+  const noticeEl = document.getElementById('notice');
+  const dlEl = document.getElementById('downloads');
+  const stopBtn = document.getElementById('stop-btn');
+  const runAll = document.getElementById('run-all');
+  const runBtns = Array.from(document.querySelectorAll('button.run'));
+
+  let jid = {{ active_jid | tojson }};
+  let timer = null;
+
+  function stopPolling() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function setBusy(busy) {
+    runBtns.forEach(b => { b.disabled = busy; });
+    runAll.disabled = busy;
+    stopBtn.hidden = !busy;
+  }
+
+  function note(text, kind) {
+    noticeEl.textContent = text;
+    noticeEl.className = 'notice' + (kind ? ' ' + kind : '');
+    noticeEl.hidden = !text;
+  }
+
+  function row(key) {
+    return document.querySelector('.src[data-key="' + key + '"]');
+  }
+
+  const STATE_TEXT = {
+    pending: '等待中', running: '爬取中', done: '完成',
+    error: '失敗', stopped: '已停止',
+  };
+
+  function renderSource(s) {
+    const el = row(s.key);
+    if (!el) return;
+
+    const chip = el.querySelector('.chip');
+    chip.textContent = STATE_TEXT[s.state] || s.state;
+    chip.className = 'chip ' + s.state;
+    chip.hidden = false;
+
+    const prog = el.querySelector('.src-prog');
+    const fill = el.querySelector('.bar-fill');
+    const stat = el.querySelector('.src-stat');
+
+    if (s.state === 'pending') { prog.hidden = true; return; }
+    prog.hidden = false;
+
+    const pct = s.total > 0 ? Math.min(100, Math.round(s.done / s.total * 100)) : 0;
+    fill.style.width = (s.state === 'done' ? 100 : pct) + '%';
+    fill.classList.toggle('done', s.state === 'done');
+    fill.classList.toggle('bad', s.state === 'error');
+
+    if (s.state === 'error') {
+      stat.textContent = s.error || '失敗';
+    } else if (s.total > 0) {
+      stat.textContent = `${s.done}/${s.total}　已抓 ${s.rows} 筆`;
+    } else {
+      // 總數還沒問到（品牌清單還在拉）。硬掰一個分母只會讓進度條說謊。
+      stat.textContent = s.rows > 0 ? `已抓 ${s.rows} 筆` : '準備中 ...';
+    }
+  }
+
+  function renderDownloads(d) {
+    const items = [];
+    if (d.zip) {
+      items.push({
+        href: ZIP_URL.replace('__JID__', d.jid),
+        label: '一次下載全部（' + d.zip.name + '）',
+        kb: d.zip.kb,
+      });
+    }
+    d.files.forEach(f => items.push({
+      href: FILE_URL.replace('__JID__', d.jid).replace('__NAME__', encodeURIComponent(f.name)),
+      label: f.name,
+      kb: f.kb,
+    }));
+
+    if (!items.length) { dlEl.hidden = true; return; }
+    dlEl.innerHTML = '';
+    items.forEach(it => {
+      const a = document.createElement('a');
+      a.href = it.href;
+      const name = document.createElement('span');
+      name.textContent = it.label;
+      const size = document.createElement('span');
+      size.className = 'size';
+      size.textContent = it.kb + ' KB';
+      a.append(name, size);
+      dlEl.appendChild(a);
+    });
+    dlEl.hidden = false;
+  }
+
+  function render(d) {
+    d.sources.forEach(renderSource);
+
+    if (d.logs && d.logs.length) {
+      // 只有內容變了才重寫，否則使用者往上捲的位置會一直被拉回去
+      const text = d.logs.join('\n');
+      if (logEl.textContent !== text) {
+        const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+        logEl.textContent = text;
+        if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+
+    if (d.state === 'running') return;
+
+    stopPolling();
+    setBusy(false);
+    renderDownloads(d);
+
+    if (d.state === 'done') {
+      const failed = d.sources.filter(s => s.state === 'error');
+      note(failed.length
+        ? `完成，但有 ${failed.length} 個來源失敗：${failed.map(s => s.label).join('、')}`
+        : '全部完成，點下面的檔案下載。', failed.length ? '' : 'good');
+    } else if (d.state === 'stopped') {
+      note('已停止。已經跑完的來源仍然可以下載。', '');
+    } else {
+      note(d.error || '執行失敗', 'bad');
+    }
+  }
+
+  async function poll() {
+    try {
+      const res = await fetch(STATUS_URL.replace('__JID__', jid), { cache: 'no-store' });
+      if (res.status === 410) {
+        stopPolling();
+        setBusy(false);
+        note('這份爬取已經過期，請重新開始。', 'bad');
+        return;
+      }
+      if (!res.ok) return;
+      render(await res.json());
+    } catch (e) {
+      // 網路暫時斷掉不必吵使用者，下一輪會自己補上
+    }
+  }
+
+  function attach() {
+    panel.hidden = false;
+    setBusy(true);
+    poll();
+    timer = setInterval(poll, 2000);
+  }
+
+  async function start(keys) {
+    note('', '');
+    dlEl.hidden = true;
+    logEl.textContent = '啟動中 ...';
+    // 這一輪沒選到的來源要把上一輪的狀態清掉，否則畫面上會混著兩次的結果
+    ALL_KEYS.forEach(k => {
+      if (keys.includes(k)) return;
+      const el = row(k);
+      el.querySelector('.chip').hidden = true;
+      el.querySelector('.src-prog').hidden = true;
+    });
+    setBusy(true);
+
+    try {
+      const res = await fetch(START_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sources: keys }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBusy(false);
+        panel.hidden = false;
+        logEl.textContent = '';
+        note(data.error || ('伺服器回應 ' + res.status), 'bad');
+        return;
+      }
+      jid = data.jid;
+      attach();
+    } catch (e) {
+      setBusy(false);
+      note('連線中斷：' + e, 'bad');
+    }
+  }
+
+  runBtns.forEach(b => b.addEventListener('click', () => start([b.dataset.key])));
+  runAll.addEventListener('click', () => start(ALL_KEYS.slice()));
+
+  stopBtn.addEventListener('click', async function () {
+    stopBtn.disabled = true;
+    stopBtn.textContent = '停止中 ...';
+    try {
+      await fetch(STOP_URL.replace('__JID__', jid), { method: 'POST' });
+    } catch (e) { /* 停不掉就等它自己跑完 */ }
+    stopBtn.disabled = false;
+    stopBtn.textContent = '停止';
+  });
+
+  // 複製 Prompt。clipboard API 只在 https / localhost 能用，其餘退回舊招。
+  const copyBtn = document.getElementById('copy-btn');
+  copyBtn.addEventListener('click', async function () {
+    const text = document.getElementById('prompt-text').textContent;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+      ta.remove();
+    }
+    copyBtn.textContent = ok ? '已複製' : '複製失敗，請手動選取';
+    setTimeout(() => { copyBtn.textContent = '複製 Prompt'; }, 2000);
+  });
+
+  // 重新整理或關掉分頁再回來時，接回還在跑的那份工作
+  if (jid) attach();
+})();
+</script>
+{% endblock %}

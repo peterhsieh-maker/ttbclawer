@@ -9,3 +9,7 @@ openpyxl>=3.1,<4
 # 虎航海關報表是舊版 .xls（BIFF），openpyxl 讀不了，pandas 會自動轉交 xlrd。
 # xlrd 2.x 刻意只支援 .xls，正好。
 xlrd>=2.0,<3
+# 同業比價爬蟲用。這幾個站不需要瀏覽器，純 HTTP 就抓得到，所以沒有動到
+# selenium —— 開一顆 Chrome 去抓靜態商品頁只是白花 300MB 記憶體。
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
