@@ -52,18 +52,43 @@ def _probe(label: str, url: str, headers: dict, check=None) -> dict:
     entry["status"] = resp.status_code
     entry["ok"] = resp.ok
     entry["blocked"] = resp.status_code in BLOCK_STATUSES
-    entry["hints"] = {
-        h: resp.headers[h] for h in WAF_HINT_HEADERS if h in resp.headers
-    }
+    try:
+        entry["hints"] = {
+            h: str(resp.headers[h]) for h in WAF_HINT_HEADERS if h in resp.headers
+        }
+    except Exception:
+        entry["hints"] = {}
+
     if not resp.ok:
-        # 被擋的頁面通常會講是誰擋的（AWS WAF 會回一段固定的 HTML）
-        entry["body"] = " ".join(resp.text[:400].split())
+        # 被擋的頁面通常會講是誰擋的（AWS WAF 會回一段固定的 HTML）。
+        # resp.text 會解碼，遇到壞掉的編碼或亂七八糟的 body 也可能拋 ——
+        # 這一頁存在的意義就是「別的東西都壞了還能看」，它自己不能倒。
+        try:
+            entry["body"] = " ".join(resp.text[:400].split())
+        except Exception as e:
+            entry["body"] = f"（內容讀不出來：{type(e).__name__}）"
     elif check is not None:
         try:
             entry["parsed"] = check(resp)
         except Exception as e:
             entry["parsed"] = f"解析失敗：{type(e).__name__}: {e}"[:200]
     return entry
+
+
+def _safe_probe(label: str, url: str, headers: dict, check=None) -> dict:
+    """_probe 本身出事也要留下一行紀錄，不能讓整頁變成 500。"""
+    try:
+        return _probe(label, url, headers, check)
+    except Exception as e:
+        return {"target": label, "url": url, "ok": False,
+                "error": f"診斷本身出錯：{type(e).__name__}: {e}"[:300]}
+
+
+def _safe_identity() -> dict:
+    try:
+        return outbound_identity()
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
 
 
 def outbound_identity() -> dict:
@@ -101,16 +126,16 @@ def run() -> dict:
     probes = [
         # 新光是出問題的那個，多打一次首頁：分辨「整個網域擋你」還是
         # 「只有商品分類那條路徑擋你」
-        _probe("新光三越 分類頁", f"{SKM_LINKS[0]}?page=1", SKM_HEADERS,
+        _safe_probe("新光三越 分類頁", f"{SKM_LINKS[0]}?page=1", SKM_HEADERS,
                check=lambda r: f"解析到 {len(parse_product_list(r.text))} 件商品"),
-        _probe("新光三越 首頁", "https://online.skm.com.tw/", SKM_HEADERS),
-        _probe("昇恆昌 分類頁", everrich_url, EVERRICH_HEADERS,
+        _safe_probe("新光三越 首頁", "https://online.skm.com.tw/", SKM_HEADERS),
+        _safe_probe("昇恆昌 分類頁", everrich_url, EVERRICH_HEADERS,
                check=lambda r: f"HTML {len(r.text)} 字元"),
-        _probe("長榮 品牌 API",
+        _safe_probe("長榮 品牌 API",
                "https://www.evaskyshop.com/skyshop/api/common/main-menu?lang=tc",
                EVA_HEADERS,
                check=lambda r: f"{len(r.json().get('landingPageCategories', []))} 個分類節點"),
-        _probe("星宇 品牌列表", STARLUX_LIST_URL, STARLUX_HEADERS,
+        _safe_probe("星宇 品牌列表", STARLUX_LIST_URL, STARLUX_HEADERS,
                check=lambda r: f"HTML {len(r.text)} 字元"),
     ]
 
@@ -132,7 +157,7 @@ def run() -> dict:
 
     return {
         "verdict": verdict,
-        "outbound": outbound_identity(),
+        "outbound": _safe_identity(),
         "sources": {k: s.label for k, s in SOURCES.items()},
         "total_seconds": round(time.monotonic() - started, 1),
         "probes": probes,

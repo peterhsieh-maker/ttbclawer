@@ -13,6 +13,7 @@
 """
 
 import io
+import json
 import os
 import re
 import shutil
@@ -722,9 +723,21 @@ def market_selftest():
     if not _market_diag_lock.acquire(blocking=False):
         return jsonify({"error": "已有一個診斷在跑，請稍候"}), 429
     try:
-        return jsonify(market_diag.run())
+        report = market_diag.run()
+    except Exception as e:
+        # 這頁是別的東西壞掉時最後的觀測手段，它自己絕不能變成 500 ——
+        # 那樣就從「看得到現場」退回「什麼都不知道」。
+        app.logger.exception("同業比價連線診斷失敗")
+        report = {"verdict": f"診斷本身出錯：{type(e).__name__}: {e}"}
     finally:
         _market_diag_lock.release()
+
+    # 這份報告是要給人讀、直接複製貼出來的。jsonify 預設 ensure_ascii=True，
+    # 會把所有中文變成 \uXXXX，整頁等於不能讀，所以自己輸出 UTF-8 並縮排。
+    return app.response_class(
+        json.dumps(report, ensure_ascii=False, indent=2),
+        mimetype="application/json; charset=utf-8",
+    )
 
 
 @app.route("/market/zip/<jid>")
