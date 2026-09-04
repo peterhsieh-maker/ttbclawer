@@ -330,7 +330,10 @@ def download():
     if sess.state is not State.DONE:
         abort(404)
 
+    # 只在真的送得出東西時才標記 —— 下面兩條 abort(404) 的路徑什麼都沒給，
+    # 標了的話進度頁會以為使用者拿到檔案了，反而不再自動下載。
     if sess.zip_path and sess.zip_path.exists():
+        sess.downloaded_once = True
         return send_file(
             sess.zip_path,
             as_attachment=True,
@@ -340,6 +343,7 @@ def download():
 
     files = _result_files(sess)
     if len(files) == 1:
+        sess.downloaded_once = True
         return send_file(files[0], as_attachment=True, download_name=files[0].name)
     abort(404)
 

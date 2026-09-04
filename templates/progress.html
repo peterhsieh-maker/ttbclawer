@@ -167,14 +167,19 @@
         // 其餘會 abort(404)。不先問清楚就自動觸發，使用者會看到「已自動
         // 開始下載」但下載資料夾裡什麼都沒有。
         if (data.has_zip || data.file_count === 1) {
-          startDownload();
+          // 已經拿過檔案就別再自動觸發。下面那個 downloadStarted 只管得了
+          // 同一次頁面載入內的重複觸發；從檔案清單或出錯現場按「回進度頁」
+          // 回來是全新的頁面、旗標歸零，要靠伺服器記著的這個才擋得住。
+          const already = data.downloaded_once;
+          if (!already) startDownload();
           // 按鈕留著當備援，並改成「重新下載」—— 沒有點擊行為的自動下載
           // 可能被瀏覽器設定擋掉，擋掉時這顆就是唯一的出路。
           downloadForm.hidden = false;
           document.getElementById('download-btn').textContent =
             data.has_zip ? `重新下載 zip（${data.file_count} 個檔案）` : '重新下載';
-          subtitleEl.textContent =
-            '已自動開始下載。沒有反應的話，按下面的按鈕。';
+          subtitleEl.textContent = already
+            ? '這份檔案已經下載過了。需要的話，按下面的按鈕再下載一次。'
+            : '已自動開始下載。沒有反應的話，按下面的按鈕。';
         } else {
           subtitleEl.textContent =
             '打包沒有成功，請用下面的「逐一下載」把檔案存下來。';

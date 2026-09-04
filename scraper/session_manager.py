@@ -62,6 +62,11 @@ class Session:
     logs: list[str] = field(default_factory=list)
     result: Optional[RunResult] = None
     zip_path: Optional[Path] = None
+    # 檔案已經送出過一次了嗎（自動或手動按按鈕都算）。進度頁上那個「別下載
+    # 兩次」的旗標是 JS 變數，只要頁面重新載入就歸零 —— 從檔案清單或出錯現場
+    # 按「回進度頁」回來時，狀態還是 done，於是又自動下載一次。旗標記在這裡
+    # 才跟著這份工作走，重新整理也不會忘。
+    downloaded_once: bool = False
     error: str = ""
     # 背景執行緒要傳話給使用者時用（例如「驗證碼不對」）。不能用 flash，
     # 那需要 request context，背景執行緒沒有。
@@ -97,6 +102,7 @@ class Session:
                 "downloaded": res.downloaded if res else 0,
                 "failed": list(res.failed) if res else [],
                 "has_zip": self.zip_path is not None and self.zip_path.exists(),
+                "downloaded_once": self.downloaded_once,
                 "file_count": file_count,
                 "captures": len(self.crawler.captures) if self.crawler else 0,
             }
