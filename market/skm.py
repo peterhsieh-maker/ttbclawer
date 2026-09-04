@@ -183,7 +183,7 @@ def crawl(rep) -> list[dict]:
             rep.step()
 
     if blocked and not all_rows:
-        raise SourceError(blocked_message("新光三越", blocked))
+        raise SourceError(blocked_message("新光三越", blocked, "skm"))
     if failed == len(LINKS):
         # 全部分類都失敗、又不是被擋 —— 那就真的是站台結構變了
         raise SourceError("新光三越所有分類都抓取失敗，站台結構可能已改版")

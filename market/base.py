@@ -31,11 +31,19 @@ def http_status(exc) -> int | None:
     return getattr(resp, "status_code", None)
 
 
-def blocked_message(site: str, status: int) -> str:
+def blocked_message(site: str, status: int, key: str = "") -> str:
+    """被擋時要講的話。
+
+    重點是給一條真的走得通的路。只說「被擋了」等於把問題丟回去 —— 對方是
+    照來源 IP 擋的，使用者在網頁上再按幾次都不會變。從公司網路跑本機那支
+    才是當下唯一有效的辦法。
+    """
+    cmd = f"python -m market.local {key}".rstrip()
     return (
         f"{site}擋下了這台伺服器的連線（HTTP {status}）。這不是版型改版 —— "
-        "同一支程式從別的網路仍然抓得到，代表對方是依來源 IP 擋的"
-        "（雲端機房的 IP 常被列進名單）。換一個出口 IP 才有用，改 headers 沒有用。"
+        "同一支程式從公司網路仍然抓得到，代表對方是依來源 IP 擋的"
+        "（雲端機房的 IP 常被列進名單），改 headers、重試都沒有用。"
+        f"請改在公司電腦的 web 資料夾裡跑：{cmd}"
     )
 
 
