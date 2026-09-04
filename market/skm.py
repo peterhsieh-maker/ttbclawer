@@ -11,11 +11,12 @@
 import json
 import math
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from .base import SourceError
+from .base import BLOCK_STATUSES, SourceError, blocked_message, http_status
 
 BASE = "https://online.skm.com.tw"
 MAX_WORKERS = 8          # 同時併發數
@@ -76,12 +77,27 @@ def parse_main_title(html: str) -> str:
     return json.loads(f'"{m.group(1)}"')
 
 
-def fetch_page(session: requests.Session, classify_url: str, page: int) -> str:
+def fetch_page(session: requests.Session, classify_url: str, page: int,
+               retry: int = 3) -> str:
+    """抓一頁，連線問題與 5xx 會重試。
+
+    被擋下（403 那類）刻意不重試：對方是照來源 IP 擋的，再打幾次不會變成
+    200，只是讓使用者多等、也多惹對方一次。
+    """
     sep = "&" if "?" in classify_url else "?"
     url = f"{classify_url}{sep}page={page}"
-    resp = session.get(url, timeout=TIMEOUT, headers=HEADERS)
-    resp.raise_for_status()
-    return resp.text
+    for attempt in range(retry):
+        try:
+            resp = session.get(url, timeout=TIMEOUT, headers=HEADERS)
+            resp.raise_for_status()
+            return resp.text
+        except requests.HTTPError as e:
+            if http_status(e) in BLOCK_STATUSES or attempt == retry - 1:
+                raise
+        except requests.RequestException:
+            if attempt == retry - 1:
+                raise
+        time.sleep(1.5 * (attempt + 1))
 
 
 def product_to_row(p: dict, category: str) -> dict:
@@ -144,6 +160,7 @@ def crawl(rep) -> list[dict]:
 
     all_rows: list[dict] = []
     failed = 0
+    blocked = None
     with requests.Session() as session:
         session.headers.update(HEADERS)
         for url in LINKS:
@@ -153,13 +170,21 @@ def crawl(rep) -> list[dict]:
                 got = scrape_classify(session, url, rep)
             except Exception as e:
                 failed += 1
-                rep.log(f"　　! {url} 失敗：{type(e).__name__}: {e}")
                 got = []
+                status = http_status(e)
+                if status in BLOCK_STATUSES:
+                    # 照 IP 擋的話 11 個分類會一路擋到底，剩下 10 次請求純屬白打
+                    blocked = status
+                    rep.log(f"　　被擋下（HTTP {status}），其餘分類不再嘗試")
+                    break
+                rep.log(f"　　! {url} 失敗：{type(e).__name__}: {e}")
             all_rows.extend(got)
             # rows 已經在 scrape_classify 裡逐頁加過了，這裡只推進分類進度
             rep.step()
 
+    if blocked and not all_rows:
+        raise SourceError(blocked_message("新光三越", blocked))
     if failed == len(LINKS):
-        # 全部分類都失敗＝不是偶發網路問題，是站台結構或連線整個不通
+        # 全部分類都失敗、又不是被擋 —— 那就真的是站台結構變了
         raise SourceError("新光三越所有分類都抓取失敗，站台結構可能已改版")
     return all_rows

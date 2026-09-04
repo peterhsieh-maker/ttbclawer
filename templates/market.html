@@ -9,10 +9,6 @@
 
 <div class="card">
   <h1>同業比價爬蟲</h1>
-  <p class="sub">
-    按下按鈕就開始抓對方網站上的商品與價格，跑完直接下載
-    <code>{{ example_name }}</code>。整批要跑好幾分鐘，請保持此分頁開啟。
-  </p>
 
   <div class="srclist">
     {% for s in sources %}
@@ -59,7 +55,8 @@
   .card + .card { margin-top: 24px; }
   code { padding: 1px 5px; border-radius: 4px; background: #eef1f4; font-size: 12.5px; }
 
-  .srclist { border-top: 1px solid var(--line); }
+  /* 標題底下原本有一段說明文字，拿掉之後要自己補回間距 */
+  .srclist { margin-top: 20px; border-top: 1px solid var(--line); }
   .src { padding: 14px 2px; border-bottom: 1px solid var(--line); }
   .src-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .src-id { min-width: 0; }

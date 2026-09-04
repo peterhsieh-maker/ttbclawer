@@ -39,7 +39,7 @@ from flask import (
 )
 
 from compare import com_tool, tiger_tool
-from market import ALL_KEYS, ANALYSIS_PROMPT, SOURCES, output_name
+from market import ALL_KEYS, ANALYSIS_PROMPT, SOURCES
 from market.jobs import MarketJobManager
 from scraper import browser
 from scraper.crawler import LIST_URL, LoginError, MfaRejected
@@ -647,12 +647,9 @@ market_jobs = MarketJobManager()
 def market():
     # 重新整理或關掉分頁再回來時，接回還在跑的那份工作
     job = market_jobs.get(session.get("market_jid"))
-    sources = [SOURCES[k] for k in ALL_KEYS]
     return render_template(
         "market.html",
-        sources=sources,
-        # 說明文字裡那個「長榮_0904.xlsx」的例子，跟著今天的日期走
-        example_name=output_name(SOURCES["eva"]),
+        sources=[SOURCES[k] for k in ALL_KEYS],
         active_jid=job.jid if job else "",
         prompt=ANALYSIS_PROMPT,
     )

@@ -19,6 +19,26 @@ class SourceError(RuntimeError):
     """
 
 
+# 對方明確把我們擋下來的狀態碼。這幾種跟「解析失敗」是完全不同的兩件事，
+# 講錯的代價很實際：報成「版型改版」會讓人去讀 HTML 找選擇器，但真正要
+# 處理的是連線來源。
+BLOCK_STATUSES = (401, 403, 406, 429)
+
+
+def http_status(exc) -> int | None:
+    """從 requests 的例外裡取出 HTTP 狀態碼；不是 HTTP 錯誤就回 None。"""
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None)
+
+
+def blocked_message(site: str, status: int) -> str:
+    return (
+        f"{site}擋下了這台伺服器的連線（HTTP {status}）。這不是版型改版 —— "
+        "同一支程式從別的網路仍然抓得到，代表對方是依來源 IP 擋的"
+        "（雲端機房的 IP 常被列進名單）。換一個出口 IP 才有用，改 headers 沒有用。"
+    )
+
+
 class Reporter:
     """爬蟲回報進度用。
 
