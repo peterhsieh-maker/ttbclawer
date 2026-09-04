@@ -84,14 +84,18 @@ def archive_name(today: date | None = None) -> str:
     return f"同業比價_{(today or date.today()):%m%d}.zip"
 
 
-# 頁面最下面那個收合區塊的內容，給使用者複製去餵 AI 分析用。
+# 頁面最下面那個收合區塊的內容，給使用者連同四個 xlsx 一起餵給 AI 用。
 #
-# TODO: 換成實際要用的 Prompt。改這個字串就好，前端會照原樣顯示與複製
-# （空白、換行都保留），不需要動 templates/market.html。
-ANALYSIS_PROMPT = """（這段文字還沒設定。）
+# 逐字照使用者給的原文，包括斷行與空格 —— 前端用 <pre> 顯示、複製時取
+# textContent，兩邊都保留原樣。要改內容改這個字串就好，不必動
+# templates/market.html。
+ANALYSIS_PROMPT = """請根據我給你 長榮 星宇 新光 跟 昇恆昌 的資料幫我做以下事情
 
-請把要給使用者複製的分析 Prompt 貼到 market/__init__.py 的
-ANALYSIS_PROMPT 這個常數裡，這個區塊就會顯示它。"""
+幫我看看給你的檔案裡的品名與品牌
+
+然後 在這個excel新增四個欄位 (長榮 星宇 新光 跟 昇恆昌)
+
+如果品名 有出現在這四個 競品裡面，幫我把它的價格打在對應的欄位上，並且在價格上面塞入超連結，最後再幫我新增一個官網欄位，幫我用web search去看看這個商品的官網或是零售通路上的價格，一樣把超連結放在價格裡面"""
 
 
 __all__ = [
