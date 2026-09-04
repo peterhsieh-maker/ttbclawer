@@ -40,6 +40,7 @@ from flask import (
 
 from compare import com_tool, tiger_tool
 from market import ALL_KEYS, ANALYSIS_PROMPT, SOURCES
+from market import diag as market_diag
 from market.jobs import MarketJobManager
 from scraper import browser
 from scraper.crawler import LIST_URL, LoginError, MfaRejected
@@ -705,6 +706,25 @@ def market_file(jid: str, name: str):
     return send_file(
         io.BytesIO(content), as_attachment=True, download_name=name, mimetype=XLSX_MIME
     )
+
+
+_market_diag_lock = threading.Lock()
+
+
+@app.route("/market/selftest")
+def market_selftest():
+    """從伺服器這一端實地打四個站，回報誰擋了、以及這台機器的出口 IP。
+
+    本機抓得到、雲端回 403 的時候，錯誤訊息本身分不出是「程式要改」還是
+    「連線來源要換」。這頁把兩者分開 —— 出口 IP 與所屬機房正是對方 WAF
+    判斷的依據，也是唯一能解釋「同一支程式兩種結果」的變數。
+    """
+    if not _market_diag_lock.acquire(blocking=False):
+        return jsonify({"error": "已有一個診斷在跑，請稍候"}), 429
+    try:
+        return jsonify(market_diag.run())
+    finally:
+        _market_diag_lock.release()
 
 
 @app.route("/market/zip/<jid>")

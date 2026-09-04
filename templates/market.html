@@ -41,6 +41,10 @@
 
     <button type="button" id="stop-btn" class="ghost" hidden>停止</button>
   </div>
+
+  <p class="diag">
+    <a href="{{ url_for('market_selftest') }}" target="_blank" rel="noopener">連線診斷</a>
+  </p>
 </div>
 
 <div class="card">
@@ -120,6 +124,10 @@
   .downloads a:hover { background: #f4f8fc; border-color: var(--brand); }
   .downloads a .size { color: var(--muted); font-size: 12px; font-weight: 400; }
   #stop-btn { margin-top: 16px; }
+
+  .diag { margin: 22px 0 0; text-align: right; font-size: 12.5px; }
+  .diag a { color: var(--muted); text-decoration: none; }
+  .diag a:hover { color: var(--brand); text-decoration: underline; }
 
   #prompt-box summary {
     cursor: pointer; font-weight: 600; font-size: 15px;
