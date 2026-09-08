@@ -64,6 +64,28 @@
 
 </div>
 
+<div class="card">
+  <h1>華航庫存彙整</h1>
+  <p class="sub">把華航五個倉的原始檔一次拖進下面的框（或點擊選擇），填上資料日期，算完會直接下載 <code>華航庫存-日期.xlsx</code>。</p>
+
+  <form class="compare" data-url="{{ url_for('purchasing_kz') }}">
+    <label for="kz-files">1. 五個倉的原始檔</label>
+    <div class="dropzone">
+      <input type="file" id="kz-files" name="files" accept=".xlsx,.xlsm,.xls" multiple required>
+      <span class="dz-text">拖曳 5 個檔案到這裡，或點擊選擇（可一次選多個）</span>
+    </div>
+    <p class="hint">TPEKSCI／TPEKNCP／TSAKNCI／KHHKNCI／RMQKNCI 五個原本的 <code>.xls</code>，順序、檔名不拘 —— 是哪個倉看檔案裡的 SITA_CODE。每個檔要有 SITA_CODE、PART_NO、PRE_QTY、RC_QTY、AL_IN_QTY、AL_OUT_QTY、CS_QTY、TR_QTY、END_STO_QTY、END_FLO_QTY、END_TTL_QTY、ENG_NAME 這 12 個欄位，其餘的金額／單價欄會拿掉。</p>
+
+    <label for="kz-date">2. 資料日期</label>
+    <input type="date" id="kz-date" name="date" value="{{ today }}" required>
+    <p class="hint">只用來命名輸出檔：2026-07-08 → <code>華航庫存-20260708.xlsx</code>。輸出一個檔、五張工作表，各以倉別命名。</p>
+
+    <button type="submit">開始彙整</button>
+    <div class="result" hidden></div>
+  </form>
+
+</div>
+
 <style>
   .card + .card { margin-top: 24px; }
 
@@ -117,9 +139,13 @@
     const idle = text.textContent;
 
     input.addEventListener('change', function () {
-      const f = input.files[0];
-      text.textContent = f ? f.name : idle;
-      zone.classList.toggle('filled', !!f);
+      const files = Array.from(input.files);
+      const names = files.map(function (f) { return f.name; });
+      // 多檔的框把每個檔名都列出來，少選了一個當場就看得到
+      text.textContent = !files.length ? idle
+        : files.length === 1 ? names[0]
+        : files.length + ' 個檔案：' + names.join('、');
+      zone.classList.toggle('filled', files.length > 0);
     });
     ['dragenter', 'dragover'].forEach(function (ev) {
       input.addEventListener(ev, function () { zone.classList.add('drag'); });
@@ -137,7 +163,18 @@
     });
   });
 
-  // 兩個比對表單走同一套：送哪個網址、存成什麼檔名寫在 form 的 data-* 上。
+  // 三個表單走同一套：送哪個網址寫在 form 的 data-url 上。存成什麼檔名以
+  // 伺服器回的 Content-Disposition 為準（彙整檔的檔名帶日期，只有後端知道）；
+  // 讀不到才退回 data-filename。
+  function downloadName(resp, form) {
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    if (m) {
+      try { return decodeURIComponent(m[1]); } catch (err) { /* 壞掉的編碼就用備援 */ }
+    }
+    return form.dataset.filename || 'download.xlsx';
+  }
+
   document.querySelectorAll('form.compare').forEach(function (form) {
     const btn = form.querySelector('button[type=submit]');
     const box = form.querySelector('.result');
@@ -178,7 +215,7 @@
         const url = URL.createObjectURL(await resp.blob());
         const a = document.createElement('a');
         a.href = url;
-        a.download = form.dataset.filename;
+        a.download = downloadName(resp, form);
         document.body.appendChild(a);
         a.click();
         a.remove();

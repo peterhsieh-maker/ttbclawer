@@ -1,3 +1,6 @@
 # 這個 repo 會被 build 成 Linux container，換行符一律用 LF，
 # 免得在 Windows 上 commit 出 CRLF、進到容器裡讓 shell 或 Dockerfile 出怪事。
 * text=auto eol=lf
+# compare/華航庫存彙整.vbs 是 UTF-16 的原始桌機腳本，只當對照用。
+# 明講是二進位：換行一旦被轉成 LF，Windows Script Host 就讀不了它。
+*.vbs -text

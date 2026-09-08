@@ -39,7 +39,7 @@ from flask import (
     url_for,
 )
 
-from compare import com_tool, tiger_tool
+from compare import com_tool, kz_tool, tiger_tool
 from market import ANALYSIS_PROMPT, SOURCES, WEB_KEYS
 from market import diag as market_diag
 from market.jobs import MarketJobManager
@@ -50,8 +50,8 @@ from scraper.session_manager import SessionManager, State
 
 app = Flask(__name__)
 
-# 採購物流部那頁要收三個 Excel。報表通常只有一兩 MB，給到 32 MB 已經很寬鬆，
-# 但還是要設上限：不設的話 Flask 會把任意大小的 body 全讀進記憶體。
+# 採購物流部那頁一次最多收五個 Excel。報表通常只有幾百 KB 到一兩 MB，給到
+# 32 MB 已經很寬鬆，但還是要設上限：不設的話 Flask 會把任意大小的 body 全讀進記憶體。
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
 def _secret_key() -> bytes:
@@ -564,7 +564,8 @@ def _run_job(sess) -> None:
 #
 # 跟上面的爬蟲流程沒有交集：不開瀏覽器、不用登入、也不佔 SessionManager 的名額。
 # 檔案上傳進來、算完直接回傳，全程在記憶體裡，伺服器不留任何檔案。
-# 兩個比對（華航 CI/KZ、虎航海關）同一頁、同一套流程，只差在收幾個檔、呼叫誰。
+# 三個工具（華航 CI/KZ 比對、虎航海關比對、華航庫存彙整）同一頁、同一套流程，
+# 只差在收幾個檔、呼叫誰。
 
 COM_FIELDS = (
     ("erp", com_tool.ERP_LABEL),
@@ -587,23 +588,20 @@ def _com_error(message: str, status: int = 400):
     return redirect(url_for("purchasing"))
 
 
-def _run_compare(fields, compare, input_error, output_name: str, what: str):
-    """收齊上傳檔、跑比對、把 xlsx 當附件回傳。"""
-    uploads = []
-    for field, label in fields:
-        f = request.files.get(field)
-        if f is None or not f.filename:
-            return _com_error(f"請選擇「{label}」")
-        uploads.append(f.read())
+def _run_tool(tool, args, input_error, output_name: str, what: str):
+    """跑一個工具函式、把它回傳的 xlsx 當附件送出去。
 
+    tool(*args) 要回 (xlsx 內容, 筆數)；input_error 是它用來說「上傳的檔不對」
+    的例外型別，訊息會原樣給使用者看。
+    """
     try:
-        content, rows = compare(*uploads)
+        content, rows = tool(*args)
     except input_error as e:
         return _com_error(str(e))
     except Exception as e:
         # 欄位齊全但內容不對（例如庫存數量欄混進文字）會走到這裡。堆疊留在
         # 伺服器 log，使用者只會看到型別和訊息 —— 足夠回報，又不外洩路徑。
-        app.logger.exception("%s 比對失敗", what)
+        app.logger.exception("%s 失敗", what)
         return _com_error(f"計算時發生非預期錯誤：{type(e).__name__}: {e}")
 
     resp = send_file(
@@ -617,9 +615,37 @@ def _run_compare(fields, compare, input_error, output_name: str, what: str):
     return resp
 
 
+def _run_compare(fields, compare, input_error, output_name: str, what: str):
+    """收齊固定幾個上傳欄位（一欄一檔）、跑比對、回傳 xlsx。"""
+    uploads = []
+    for field, label in fields:
+        f = request.files.get(field)
+        if f is None or not f.filename:
+            return _com_error(f"請選擇「{label}」")
+        uploads.append(f.read())
+    return _run_tool(compare, uploads, input_error, output_name, what)
+
+
+KZ_DATE_FORMATS = ("%Y-%m-%d", "%Y%m%d")
+
+
+def _kz_date(s: str) -> str | None:
+    """彙整檔名用的資料日期，回傳 8 碼 YYYYMMDD；格式不對回 None。
+
+    網頁的日期欄送出來是 YYYY-MM-DD；直接打 8 碼（原本 VBS 的格式）也收。
+    """
+    s = (s or "").strip()
+    for fmt in KZ_DATE_FORMATS:
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y%m%d")
+        except ValueError:
+            continue
+    return None
+
+
 @app.route("/purchasing")
 def purchasing():
-    return render_template("purchasing.html")
+    return render_template("purchasing.html", today=date.today().isoformat())
 
 
 @app.route("/purchasing/compare", methods=["POST"])
@@ -633,6 +659,24 @@ def purchasing_compare():
 def purchasing_tiger():
     return _run_compare(
         TIGER_FIELDS, tiger_tool.compare, tiger_tool.TigerInputError, tiger_tool.OUTPUT_NAME, "虎航海關"
+    )
+
+
+@app.route("/purchasing/kz", methods=["POST"])
+def purchasing_kz():
+    """華航庫存彙整：一個欄位收五個檔（順序、檔名不拘），外加一個日期。"""
+    files = [
+        (f.filename, f.read())
+        for f in request.files.getlist("files")
+        if f is not None and f.filename
+    ]
+    if not files:
+        return _com_error(f"請選擇「{kz_tool.FILES_LABEL}」")
+    date_str = _kz_date(request.form.get("date", ""))
+    if date_str is None:
+        return _com_error("資料日期格式不正確，請用 YYYY-MM-DD 或 8 碼 YYYYMMDD")
+    return _run_tool(
+        kz_tool.merge, [files], kz_tool.KzInputError, kz_tool.output_name(date_str), "華航庫存彙整"
     )
 
 
