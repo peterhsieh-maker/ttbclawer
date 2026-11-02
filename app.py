@@ -22,6 +22,8 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
+import requests
+
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -470,6 +472,50 @@ def finish():
 @app.route("/healthz")
 def healthz():
     return jsonify({"ok": True, "active_sessions": manager.count()})
+
+
+@app.route("/netcheck")
+def netcheck():
+    """不透過 Chrome，直接用 HTTP 測容器能不能連到虎航，並回報出口 IP。
+
+    用來分辨「Chrome 載不動」到底是 Chrome 的問題，還是容器根本連不到／被虎航擋
+    （雲端機房 IP 常被 WAF 擋，就像同業比價的新光三越那樣）。出口 IP 也是萬一要
+    請虎航放行名單時要給對方的東西。
+    """
+    out: dict = {}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+        )
+    }
+    t0 = time.monotonic()
+    try:
+        r = requests.get(LOGIN_URL, headers=headers, timeout=25)
+        out["tigerair"] = {
+            "ok": True,
+            "status": r.status_code,
+            "bytes": len(r.content),
+            "seconds": round(time.monotonic() - t0, 1),
+            "has_login_form": ('id="PW"' in r.text) or ("EMPLOYEE_NO" in r.text),
+            "server": r.headers.get("Server", ""),
+        }
+    except Exception as e:
+        out["tigerair"] = {
+            "ok": False,
+            "error": f"{type(e).__name__}: {e}"[:300],
+            "seconds": round(time.monotonic() - t0, 1),
+        }
+    for name, url in (("egress_ip", "https://api.ipify.org"), ("egress_ip_alt", "https://ifconfig.me/ip")):
+        try:
+            out[name] = requests.get(url, timeout=10).text.strip()[:60]
+            break
+        except Exception as e:
+            out[name] = f"err: {type(e).__name__}"
+    return app.response_class(
+        json.dumps(out, ensure_ascii=False, indent=2),
+        mimetype="application/json; charset=utf-8",
+    )
 
 
 _selftest_lock = threading.Lock()
