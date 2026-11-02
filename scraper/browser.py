@@ -116,6 +116,25 @@ def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
     # headless 沒有實體視窗，要明確給尺寸，否則 RWD 會把按鈕收進漢堡選單裡
     options.add_argument("--window-size=1920,1080")
 
+    # 容器裡（Zeabur 小機器）記憶體／CPU 吃緊時，headless Chromium 的 renderer
+    # 容易沒回應被判「Timed out receiving message from renderer」。新站的登入頁又
+    # 很重（光 kendo.all.min.js 就 2MB 多）。下面這組旗標把用不到的背景功能、
+    # GPU rasterizer、擴充功能、分頁背景節流全關掉，降低記憶體與 CPU 負擔、
+    # 讓 renderer 穩一點。都是純減負、不改任何行為。
+    for flag in (
+        "--disable-software-rasterizer",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
+        "--mute-audio",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ):
+        options.add_argument(flag)
+
     options.add_argument(f"--user-data-dir={profile_dir}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
 

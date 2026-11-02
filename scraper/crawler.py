@@ -134,8 +134,25 @@ class TigerCrawler:
 
         回傳 True＝需要登入（出現帳密欄位）；False＝其實已經是登入狀態
         （profile 的 cookie 還有效，直接進了首頁），呼叫端可略過驗證碼直接跑。
+
+        容器剛啟動、第一次開這個很重的登入頁時，renderer 偶爾會在資源吃緊下
+        沒回應（Timed out receiving message from renderer）。這種是瞬間卡頓，
+        重試一次通常就過，所以 driver.get 包一層重試，不要第一下就讓整個登入失敗。
         """
-        self.driver.get(LOGIN_URL)
+        last_err = None
+        for attempt in (1, 2, 3):
+            try:
+                self.driver.get(LOGIN_URL)
+                last_err = None
+                break
+            except TimeoutException as e:
+                last_err = e
+                time.sleep(2)
+        if last_err is not None:
+            raise LoginError(
+                "連虎航登入頁時瀏覽器沒有回應（容器資源可能不足）。"
+                "稍等再試一次；若常發生，請把部署的記憶體調大。"
+            ) from last_err
         try:
             WebDriverWait(self.driver, LOGIN_TIMEOUT).until(
                 lambda d: bool(d.find_elements(By.ID, "PW"))
