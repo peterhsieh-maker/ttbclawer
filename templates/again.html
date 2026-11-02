@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1>再抓一份</h1>
+  <p class="sub">沿用上次的登入，不必再輸入帳密或驗證碼。</p>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab" data-job="loading">裝載表</button>
+    <button type="button" class="tab" data-job="sales">銷售詳情報表</button>
+  </div>
+
+  <form method="post" action="{{ url_for('again') }}" id="again-form">
+    <input type="hidden" name="job_type" id="job_type" value="{{ job_type }}">
+
+    <div id="pane-loading">
+      <label for="target_date">航班起飛日期</label>
+      <input type="date" id="target_date" name="target_date" value="{{ today }}">
+      <p class="hint">裝載表會把 KHH、TPE 兩站當天的資料做成一個 Excel，TPE、KHH 各一張工作表。</p>
+    </div>
+
+    <div id="pane-sales" hidden>
+      <div class="range">
+        <div>
+          <label for="date_from">起始日期</label>
+          <input type="date" id="date_from" name="date_from" value="{{ month_start }}">
+        </div>
+        <div>
+          <label for="date_to">結束日期</label>
+          <input type="date" id="date_to" name="date_to" value="{{ month_end }}">
+        </div>
+      </div>
+      <p class="hint">預設當月 1 號到今天，兩個日期都可以自己改。</p>
+    </div>
+
+    <button type="submit" id="submit-btn">開始</button>
+  </form>
+
+  <form action="{{ url_for('finish') }}" method="post">
+    <button type="submit" class="ghost">結束並回首頁</button>
+  </form>
+</div>
+
+<style>
+  .tabs {
+    display: flex; gap: 4px; margin: 14px 0 20px;
+    padding: 4px; border-radius: 10px; background: #eaeef3;
+  }
+  .tab {
+    flex: 1; margin: 0; padding: 8px 10px;
+    background: transparent; color: var(--muted);
+    border: 0; border-radius: 7px;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab.active { background: #fff; color: var(--brand); box-shadow: 0 1px 2px rgba(16,24,40,.1); }
+  .hint { margin: 8px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+  .range { display: flex; gap: 12px; }
+  .range > div { flex: 1; }
+</style>
+
+<script>
+(function () {
+  const jobEl = document.getElementById('job_type');
+  const panes = { loading: document.getElementById('pane-loading'),
+                  sales: document.getElementById('pane-sales') };
+
+  function selectJob(job) {
+    jobEl.value = job;
+    for (const [k, pane] of Object.entries(panes)) {
+      pane.hidden = (k !== job);
+      pane.querySelectorAll('input').forEach(i => { i.disabled = (k !== job); });
+    }
+    document.querySelectorAll('.tab').forEach(t => {
+      t.classList.toggle('active', t.dataset.job === job);
+    });
+  }
+
+  document.querySelectorAll('.tab').forEach(t => {
+    t.addEventListener('click', () => selectJob(t.dataset.job));
+  });
+
+  selectJob(jobEl.value === 'sales' ? 'sales' : 'loading');
+  bindWaitOverlay('again-form', 'submit-btn', '正在開始', '沿用上次登入，馬上開始抓這一份。');
+})();
+</script>
+{% endblock %}

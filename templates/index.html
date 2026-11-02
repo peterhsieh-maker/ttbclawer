@@ -10,22 +10,23 @@
   <h1>虎航報表下載</h1>
 
   <div class="tabs" role="tablist">
-    <button type="button" class="tab active" data-job="loading">裝載表 PDF</button>
+    <button type="button" class="tab active" data-job="loading">裝載表</button>
     <button type="button" class="tab" data-job="sales">銷售詳情報表</button>
   </div>
 
   <form method="post" action="{{ url_for('login') }}" id="login-form">
     <input type="hidden" name="job_type" id="job_type" value="loading">
 
-    <label for="username">ISM 帳號</label>
+    <label for="username">ISMS 帳號</label>
     <input type="text" id="username" name="username" required autofocus autocomplete="username">
 
     <label for="password">密碼</label>
     <input type="password" id="password" name="password" required autocomplete="current-password">
 
     <div id="pane-loading">
-      <label for="target_date">出庫日期</label>
+      <label for="target_date">航班起飛日期</label>
       <input type="date" id="target_date" name="target_date" value="{{ today }}">
+      <p class="hint">裝載表會把 KHH、TPE 兩站當天的資料做成一個 Excel，TPE、KHH 各一張工作表。</p>
     </div>
 
     <div id="pane-sales" hidden>
@@ -39,6 +40,7 @@
           <input type="date" id="date_to" name="date_to" value="{{ month_end }}">
         </div>
       </div>
+      <p class="hint">預設當月 1 號到今天，兩個日期都可以自己改。</p>
     </div>
 
     <label class="check">
@@ -64,6 +66,7 @@
   }
   .tab:hover { color: var(--ink); }
   .tab.active { background: #fff; color: var(--brand); box-shadow: 0 1px 2px rgba(16,24,40,.1); }
+  .hint { margin: 8px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
   .range { display: flex; gap: 12px; }
   .range > div { flex: 1; }
   .check {

@@ -21,8 +21,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import browser
-from .crawler import LoadingListCrawler, RunResult
-from .sales import SalesReportCrawler
+from .crawler import LoadingCrawler, RunResult
+from .sales import SalesCrawler
 
 
 class State(str, Enum):
@@ -32,13 +32,13 @@ class State(str, Enum):
     好幾十秒，撞上反向代理的逾時被切線，使用者看到的就是永遠轉不完的圈。
     """
 
-    NEED_LOGIN = "need_login"    # 剛建立，等帳密
-    LOGGING_IN = "logging_in"    # 背景正在開瀏覽器、送出帳密
-    NEED_MFA = "need_mfa"        # 帳密已送出，等郵件驗證碼
-    VERIFYING = "verifying"      # 背景正在送出驗證碼
-    RUNNING = "running"          # 下載中
-    DONE = "done"                # 跑完，zip 可下載
-    ERROR = "error"              # 出錯，訊息在 error 欄位
+    NEED_LOGIN = "need_login"        # 剛建立，等帳密
+    LOGGING_IN = "logging_in"        # 背景正在開瀏覽器、填帳密、擷取驗證碼
+    NEED_CAPTCHA = "need_captcha"    # 帳密已填，等使用者看圖輸入圖形驗證碼
+    VERIFYING = "verifying"          # 背景正在送出驗證碼並登入
+    RUNNING = "running"              # 查詢匯出中
+    DONE = "done"                    # 跑完，檔案可下載
+    ERROR = "error"                  # 出錯，訊息在 error 欄位
 
 
 @dataclass
@@ -53,12 +53,13 @@ class Session:
     profile_key: Optional[str] = None   # 有值＝用的是該帳號的持久 profile
     profile_reused: bool = False        # 這顆 profile 之前存過登入痕跡嗎
     work_dir: Optional[Path] = None
-    crawler: Optional[LoadingListCrawler] = None
+    crawler: Optional[LoadingCrawler] = None
 
     job_type: str = "loading"   # loading（裝載表）或 sales（銷售詳情報表）
-    target_date: str = ""       # 裝載表用
-    date_from: str = ""         # 銷售報表用
+    target_date: str = ""       # 要抓的日期（兩種報表都用單日）
+    date_from: str = ""         # 銷售報表的起訖（目前起訖同一天）
     date_to: str = ""
+    captcha_img: str = ""       # 驗證碼 canvas 擷下來的 PNG data URL，給前端顯示
     logs: list[str] = field(default_factory=list)
     result: Optional[RunResult] = None
     zip_path: Optional[Path] = None
@@ -158,26 +159,47 @@ class SessionManager:
             self._sessions[sid] = session  # 先占位，避免同時湧入時超額
 
         try:
-            session.profile_dir, session.profile_key = browser.acquire_user_profile(
-                username
-            )
-            # 要在開瀏覽器「之前」判斷，Chrome 一啟動就會往裡面寫東西
-            session.profile_reused = browser.profile_has_state(session.profile_dir)
+            # 每個 session 都用全新的暫存 profile（用完即刪）。新版虎航 ISMS 用的是
+            # session cookie、沒有「記住這台裝置」，所以舊站那套「每帳號持久 profile
+            # 以跳過驗證」在這裡完全沒有作用；共用同一個 profile 資料夾反而會在前一顆
+            # 瀏覽器還沒收乾淨時被鎖住，導致新 Chrome 啟動崩潰。各開各的就沒這問題。
+            session.profile_dir = browser.create_temp_profile_dir()
+            session.profile_key = None
+            session.profile_reused = False
             session.work_dir = Path(tempfile.gettempdir()) / f"ism_work_{sid[:12]}"
             download_dir = session.work_dir / "files"
             download_dir.mkdir(parents=True, exist_ok=True)
 
             session.job_type = job_type
             session.driver = browser.create_driver(session.profile_dir, download_dir)
-            # 一開始就建對型別。SalesReportCrawler 繼承了登入流程，所以登入
-            # 之後不必換物件 —— 換掉的話 captures 也會跟著換，出錯現場就斷了。
-            cls = SalesReportCrawler if job_type == "sales" else LoadingListCrawler
+            # 一開始就建對型別。SalesCrawler 繼承了登入流程，所以登入之後不必
+            # 換物件 —— 換掉的話 captures 也會跟著換，出錯現場就斷了。
+            cls = SalesCrawler if job_type == "sales" else LoadingCrawler
             session.crawler = cls(session.driver, download_dir, session.log)
         except Exception:
             self.destroy(sid)
             raise
 
         return session
+
+    def new_run(self, sess: "Session", job_type: str) -> None:
+        """在同一個 session（同一顆已登入的瀏覽器）上開一份新報表。
+
+        用在「一次登入、連續抽多份」：驗證碼過了之後瀏覽器留著，使用者可以接著
+        換報表種類或換日期再抽，不必重新登入。這裡換上對應型別的爬蟲、給一個全新的
+        下載夾，並把上一份的結果狀態清掉。登入狀態在 driver 的 cookie 上，沿用即可。
+        """
+        download_dir = sess.work_dir / f"files_{int(time.time() * 1000)}"
+        download_dir.mkdir(parents=True, exist_ok=True)
+        cls = SalesCrawler if job_type == "sales" else LoadingCrawler
+        sess.crawler = cls(sess.driver, download_dir, sess.log)
+        sess.job_type = job_type
+        sess.result = None
+        sess.zip_path = None
+        sess.downloaded_once = False
+        sess.error = ""
+        with sess._lock:
+            sess.logs.clear()
 
     def get(self, sid: str | None) -> Optional[Session]:
         """取得 session 並更新活躍時間。找不到回 None。"""

@@ -44,7 +44,7 @@ from market import ANALYSIS_PROMPT, SOURCES, WEB_KEYS
 from market import diag as market_diag
 from market.jobs import MarketJobManager
 from scraper import browser
-from scraper.crawler import LIST_URL, LoginError, MfaRejected
+from scraper.crawler import LOGIN_URL, CaptchaRejected, LoginError
 from scraper.sales import default_range as sales_default_range
 from scraper.session_manager import SessionManager, State
 
@@ -141,6 +141,7 @@ def login():
         return redirect(url_for("index"))
 
     if job_type == "sales":
+        # 銷售詳情報表：起訖區間（預設當月一號~今天，跟舊系統一致）
         date_from = valid_date(request.form.get("date_from", ""))
         date_to = valid_date(request.form.get("date_to", ""))
         if date_from is None or date_to is None:
@@ -149,13 +150,14 @@ def login():
         if date_from > date_to:
             flash("起始日期不能晚於結束日期")
             return redirect(url_for("index"))
-        target_date = None
+        target_date = f"{date_from} ~ {date_to}" if date_from != date_to else date_from
     else:
+        # 裝載表：單日
         target_date = valid_date(request.form.get("target_date", ""))
         if target_date is None:
             flash("日期格式不正確，請用 YYYY-MM-DD")
             return redirect(url_for("index"))
-        date_from = date_to = ""
+        date_from = date_to = target_date
 
     drop_session()
     try:
@@ -166,7 +168,7 @@ def login():
 
     session["sid"] = sess.sid
     sess.job_type = job_type
-    sess.target_date = target_date or f"{date_from} ~ {date_to}"
+    sess.target_date = target_date
     sess.date_from, sess.date_to = date_from, date_to
     sess.state = State.LOGGING_IN
 
@@ -180,28 +182,89 @@ def login():
 
 
 def _do_login(sess, username: str, password: str) -> None:
-    """背景執行：連上 ISM 並送出帳號密碼。
+    """背景執行：連上虎航、填好帳密、擷取驗證碼圖，然後停下來等使用者輸入。
 
     帳密只以參數形式存在於這個執行緒的 frame，不會寫到 session 物件上。
     """
     try:
-        # 把 profile 狀態寫進 log：日後又開始每次都要驗證碼時，這一行直接
-        # 分辨是「沒沿用到上次的登入狀態」還是「沿用了但 ISM 仍要求驗證」。
-        if sess.profile_key is None:
-            sess.log("（這個帳號已有另一個工作在跑，本次用全新瀏覽器，需要重新驗證）")
-        elif sess.profile_reused:
-            sess.log("已沿用你上次的瀏覽器登入狀態")
-        else:
-            sess.log("這個帳號第一次在本機登入，會需要郵件驗證碼")
-        sess.log("正在開啟瀏覽器並連線到 ISM ...")
-        # profile 改成每個帳號持久保存後，登入狀態常常還在。這裡若不先判斷就
-        # 直接送帳密，會在沒有密碼欄位的清單頁上白等 20 秒再報錯。
-        if sess.crawler.open_list_page():
+        sess.log("正在開啟瀏覽器並連線到虎航 ISMS ...")
+        # profile 的 cookie 若還有效會直接進首頁，那就不必再登入。
+        if not sess.crawler.open_login_page():
             sess.log("登入狀態仍有效，不需要重新登入")
             start_job(sess)
             return
-        sess.log("已連上 ISM，正在送出帳號密碼 ...")
-        needs_mfa = sess.crawler.submit_credentials(username, password)
+        sess.crawler.fill_credentials(username, password)
+        sess.captcha_img = sess.crawler.captcha_image()
+        sess.log("已填好帳號密碼，請看畫面上的圖形驗證碼並輸入")
+        sess.state = State.NEED_CAPTCHA
+    except LoginError as e:
+        sess.state = State.ERROR
+        sess.error = str(e)
+    except Exception as e:
+        sess.state = State.ERROR
+        sess.error = f"登入時發生非預期錯誤：{type(e).__name__}: {e}"
+    finally:
+        del password  # 不留在 frame 上，避免出現在 traceback 裡
+
+
+@app.route("/captcha", methods=["GET", "POST"])
+def captcha():
+    sess = current_session()
+    if sess is None:
+        flash("連線已逾時，請重新開始")
+        return redirect(url_for("index"))
+    if sess.state is not State.NEED_CAPTCHA:
+        return redirect(url_for("wait"))
+
+    if request.method == "GET":
+        notice, sess.notice = sess.notice, ""  # 顯示一次就清掉
+        if notice:
+            flash(notice)
+        return render_template(
+            "captcha.html", target_date=sess.target_date, captcha_img=sess.captcha_img
+        )
+
+    code = (request.form.get("code") or "").strip()
+    if not code:
+        flash("請填寫驗證碼")
+        return render_template(
+            "captcha.html", target_date=sess.target_date, captcha_img=sess.captcha_img
+        )
+
+    # 送出驗證碼＋登入要等虎航反應，一樣丟背景，理由跟 /login 相同
+    sess.state = State.VERIFYING
+    threading.Thread(target=_do_captcha, args=(sess, code), daemon=True).start()
+    return redirect(url_for("wait"))
+
+
+@app.route("/captcha/refresh", methods=["POST"])
+def captcha_refresh():
+    """換一張驗證碼。點 canvas 重畫、重新擷圖，很快，直接同步做。"""
+    sess = current_session()
+    if sess is None:
+        flash("連線已逾時，請重新開始")
+        return redirect(url_for("index"))
+    if sess.state is State.NEED_CAPTCHA and sess.crawler is not None:
+        try:
+            sess.captcha_img = sess.crawler.refresh_captcha()
+        except Exception:
+            pass  # 換不成就維持原圖，使用者還是可以按原來那張輸入
+    return redirect(url_for("captcha"))
+
+
+def _do_captcha(sess, code: str) -> None:
+    """背景執行：送出圖形驗證碼並登入，通過就直接開始跑報表。"""
+    try:
+        sess.log("正在送出驗證碼並登入 ...")
+        sess.crawler.submit_captcha(code)
+    except CaptchaRejected:
+        sess.notice = "圖形驗證碼不正確，已換一張，請重新輸入"
+        try:
+            sess.captcha_img = sess.crawler.refresh_captcha()
+        except Exception:
+            pass
+        sess.state = State.NEED_CAPTCHA  # 退回驗證碼頁，同一個 session 可以重試
+        return
     except LoginError as e:
         sess.state = State.ERROR
         sess.error = str(e)
@@ -210,62 +273,8 @@ def _do_login(sess, username: str, password: str) -> None:
         sess.state = State.ERROR
         sess.error = f"登入時發生非預期錯誤：{type(e).__name__}: {e}"
         return
-    finally:
-        del password  # 不留在 frame 上，避免出現在 traceback 裡
 
-    if needs_mfa:
-        sess.log("帳號密碼已送出，請查收信箱的驗證碼")
-        sess.state = State.NEED_MFA
-    else:
-        sess.log("不需要驗證碼，直接開始下載")
-        start_job(sess)
-
-
-@app.route("/mfa", methods=["GET", "POST"])
-def mfa():
-    sess = current_session()
-    if sess is None:
-        flash("連線已逾時，請重新開始")
-        return redirect(url_for("index"))
-    if sess.state is not State.NEED_MFA:
-        return redirect(url_for("wait"))
-
-    if request.method == "GET":
-        notice, sess.notice = sess.notice, ""  # 顯示一次就清掉
-        if notice:
-            flash(notice)
-        return render_template("mfa.html", target_date=sess.target_date)
-
-    code = (request.form.get("code") or "").strip()
-    if not code:
-        flash("請填寫驗證碼")
-        return render_template("mfa.html", target_date=sess.target_date)
-
-    # 送出驗證碼同樣要等 ISM 反應，一樣丟背景，理由跟 /login 相同
-    sess.state = State.VERIFYING
-    threading.Thread(target=_do_mfa, args=(sess, code), daemon=True).start()
-    return redirect(url_for("wait"))
-
-
-def _do_mfa(sess, code: str) -> None:
-    """背景執行：送出郵件驗證碼，通過就直接開始下載。"""
-    try:
-        sess.log("正在送出驗證碼 ...")
-        sess.crawler.submit_mfa_code(code)
-    except MfaRejected:
-        sess.notice = "驗證碼不正確或已過期，請再試一次"
-        sess.state = State.NEED_MFA  # 退回驗證碼頁，同一個 session 可以重試
-        return
-    except LoginError as e:
-        sess.state = State.ERROR
-        sess.error = str(e)
-        return
-    except Exception as e:
-        sess.state = State.ERROR
-        sess.error = f"驗證時發生非預期錯誤：{type(e).__name__}: {e}"
-        return
-
-    sess.log("驗證通過")
+    sess.log("登入成功")
     start_job(sess)
 
 
@@ -276,8 +285,8 @@ def wait():
     if sess is None:
         flash("連線已逾時，請重新開始")
         return redirect(url_for("index"))
-    if sess.state is State.NEED_MFA:
-        return redirect(url_for("mfa"))
+    if sess.state is State.NEED_CAPTCHA:
+        return redirect(url_for("captcha"))
     if sess.state in (State.RUNNING, State.DONE, State.ERROR):
         return redirect(url_for("progress"))
     return render_template("wait.html", state=sess.state.value)
@@ -292,8 +301,8 @@ def progress():
     # 還在登入／驗證階段就進來的話（例如按了上一頁），送回對應的頁面
     if sess.state in (State.LOGGING_IN, State.VERIFYING):
         return redirect(url_for("wait"))
-    if sess.state is State.NEED_MFA:
-        return redirect(url_for("mfa"))
+    if sess.state is State.NEED_CAPTCHA:
+        return redirect(url_for("captcha"))
     return render_template("progress.html", target_date=sess.target_date)
 
 
@@ -307,7 +316,7 @@ def api_status():
 
 def _archive_name(sess) -> str:
     if sess.job_type == "sales":
-        return f"{sess.date_from}_{sess.date_to}銷售詳情報表"
+        return f"{sess.target_date}銷售詳情報表"
     return f"{sess.target_date}裝載表"
 
 
@@ -397,6 +406,60 @@ def debug():
     return render_template("debug.html", captures=captures)
 
 
+@app.route("/again", methods=["GET", "POST"])
+def again():
+    """一次登入、連續抽多份：沿用同一顆已登入的瀏覽器再抽一份報表，不必重新驗證。"""
+    sess = current_session()
+    if sess is None:
+        flash("連線已逾時，請重新開始")
+        return redirect(url_for("index"))
+    # 瀏覽器還在（登入狀態還在）才用得了這條路
+    if sess.driver is None or sess.crawler is None:
+        flash("登入狀態已結束，請重新登入")
+        return redirect(url_for("index"))
+    if sess.state in (State.LOGGING_IN, State.VERIFYING, State.RUNNING):
+        return redirect(url_for("progress"))
+    if sess.state is State.NEED_CAPTCHA:
+        return redirect(url_for("captcha"))
+
+    if request.method == "GET":
+        today = date.today()
+        month_start, month_end = sales_default_range(today)
+        return render_template(
+            "again.html",
+            today=today.isoformat(),
+            month_start=month_start,
+            month_end=month_end,
+            job_type=sess.job_type,
+        )
+
+    job_type = request.form.get("job_type") or "loading"
+    if job_type not in ("loading", "sales"):
+        job_type = "loading"
+    if job_type == "sales":
+        date_from = valid_date(request.form.get("date_from", ""))
+        date_to = valid_date(request.form.get("date_to", ""))
+        if date_from is None or date_to is None:
+            flash("日期格式不正確，請用 YYYY-MM-DD")
+            return redirect(url_for("again"))
+        if date_from > date_to:
+            flash("起始日期不能晚於結束日期")
+            return redirect(url_for("again"))
+        target_date = f"{date_from} ~ {date_to}" if date_from != date_to else date_from
+    else:
+        target_date = valid_date(request.form.get("target_date", ""))
+        if target_date is None:
+            flash("日期格式不正確，請用 YYYY-MM-DD")
+            return redirect(url_for("again"))
+        date_from = date_to = target_date
+
+    manager.new_run(sess, job_type)
+    sess.target_date = target_date
+    sess.date_from, sess.date_to = date_from, date_to
+    start_job(sess)
+    return redirect(url_for("progress"))
+
+
 @app.route("/finish", methods=["POST"])
 def finish():
     """使用者按「結束並關閉」：立刻收掉瀏覽器，不用等逾時。"""
@@ -462,12 +525,11 @@ def selftest():
         )
         step("Chrome 版本", lambda: driver.capabilities.get("browserVersion"))
         step("瀏覽器語言", lambda: driver.execute_script("return navigator.languages"))
-        step("連線到 ISM 登入頁", lambda: driver.get(LIST_URL) or "已載入")
+        step("連線到虎航登入頁", lambda: driver.get(LOGIN_URL) or "已載入")
         step("最終網址", lambda: driver.current_url)
         step("頁面標題", lambda: driver.title)
-        # 這是 Vue SPA，HTML 回來之後還要跑一輪才會有表單，太早查會全部是 0
         step(
-            "等待 SPA 渲染出密碼欄位",
+            "等待登入頁出現密碼欄位",
             lambda: WebDriverWait(driver, 30)
             .until(
                 EC.presence_of_element_located(
@@ -519,7 +581,6 @@ def _run_job(sess) -> None:
                 sess.date_from, sess.date_to, should_stop=sess.should_stop
             )
         else:
-            sess.crawler.ensure_list_page()
             result = sess.crawler.run(sess.target_date, should_stop=sess.should_stop)
         sess.result = result
 
@@ -545,19 +606,10 @@ def _run_job(sess) -> None:
         sess.state = State.ERROR
         sess.error = f"{type(e).__name__}: {e}"
         sess.log(f"執行中斷：{sess.error}")
-    finally:
-        # 任務結束就不需要瀏覽器了，先放掉記憶體（一顆約 300-500MB）；
-        # zip 還在 work_dir 裡留著給人下載，等 session 回收時才一起刪。
-        #
-        # delete 一定要跟著 profile_key 判斷：持久 profile 就是「記住這台裝置」
-        # 的憑據，刪掉的話下次登入又要重新驗證碼 —— 這裡漏掉一次，整個持久化
-        # 就等於沒做。
-        if sess.driver is not None:
-            browser.quit_driver(
-                sess.driver, sess.profile_dir, delete=sess.profile_key is None
-            )
-            sess.driver = None
-            sess.profile_dir = None
+    # 跑完「不」關瀏覽器 —— 使用者選了「一次登入、連續抽多份」，那顆已登入的
+    # Chrome 要留著讓下一份報表沿用（/again），不必重打驗證碼。瀏覽器會在使用者
+    # 按「結束」或閒置逾時（SessionManager 回收）時才連同登入狀態一起銷毀。
+    # 代價是記憶體會一直佔著（一顆約 300-500MB），這是這個選項本來的取捨。
 
 
 # ---------- 採購物流部 ----------

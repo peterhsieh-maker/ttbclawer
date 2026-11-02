@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="card">
+  <h1>輸入圖形驗證碼</h1>
+  <p class="sub">這是虎航登入頁上的圖形驗證碼，請照著輸入 4 個字。</p>
+
+  <div class="captcha-box">
+    {% if captcha_img %}
+      <img src="{{ captcha_img }}" alt="圖形驗證碼" class="captcha-img">
+    {% else %}
+      <div class="captcha-img missing">讀不到驗證碼圖</div>
+    {% endif %}
+    <form method="post" action="{{ url_for('captcha_refresh') }}" class="refresh-form">
+      <button type="submit" class="ghost refresh-btn" id="refresh-btn">換一張</button>
+    </form>
+  </div>
+
+  <form method="post" action="{{ url_for('captcha') }}" id="captcha-form" autocomplete="off">
+    <label for="code">驗證碼</label>
+    <input type="text" id="code" name="code" required autofocus maxlength="4"
+           autocomplete="off" spellcheck="false">
+
+    <button type="submit" id="captcha-btn">送出並登入</button>
+  </form>
+
+  <div class="note">
+    看不清楚可以按「換一張」。登入後系統會自動查詢並下載 {{ target_date }} 的報表。
+  </div>
+</div>
+
+<style>
+  .captcha-box {
+    display: flex; align-items: center; gap: 14px;
+    margin: 18px 0 4px; flex-wrap: wrap;
+  }
+  .captcha-img {
+    height: 60px; width: 198px; max-width: 100%;
+    border: 1px solid var(--field-line); border-radius: 8px;
+    background: #fff; object-fit: contain;
+  }
+  .captcha-img.missing {
+    display: flex; align-items: center; justify-content: center;
+    color: var(--danger); font-size: 13px;
+  }
+  .refresh-form { margin: 0; }
+  .refresh-btn { margin: 0; width: auto; padding: 8px 14px; font-size: 13px; }
+</style>
+
+<script>
+// 送出後會馬上跳到等待頁，這個遮罩只蓋住中間那一瞬間
+bindWaitOverlay('captcha-form', 'captcha-btn', '正在送出驗證碼並登入', '');
+</script>
+{% endblock %}

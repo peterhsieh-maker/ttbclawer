@@ -60,8 +60,8 @@
       }
 
       // 背景做完了就把人帶到下一頁
-      if (data.state === 'need_mfa') {
-        location.href = '{{ url_for("mfa") }}';
+      if (data.state === 'need_captcha') {
+        location.href = '{{ url_for("captcha") }}';
       } else if (data.state === 'running' || data.state === 'done' || data.state === 'error') {
         location.href = '{{ url_for("progress") }}';
       } else if (data.state === 'verifying') {

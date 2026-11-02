@@ -28,8 +28,8 @@
     <button type="submit" class="ghost">查看出錯現場</button>
   </form>
 
-  <form action="{{ url_for('finish') }}" method="post">
-    <button type="submit" class="ghost" id="finish-btn">結束並回首頁</button>
+  <form id="again-form" action="{{ url_for('again') }}" method="get" hidden>
+    <button type="submit" class="ghost" id="again-btn">結束並回首頁</button>
   </form>
 </div>
 
@@ -83,7 +83,7 @@
   const summaryEl = document.getElementById('summary');
   const downloadForm = document.getElementById('download-form');
   const debugForm = document.getElementById('debug-form');
-  const finishBtn = document.getElementById('finish-btn');
+  const againForm = document.getElementById('again-form');
   const boxEl = document.getElementById('progress-box');
   const labelEl = document.getElementById('progress-label');
   const pctEl = document.getElementById('progress-pct');
@@ -153,6 +153,11 @@
       }
     }
 
+    // 跑完或出錯，瀏覽器都還留著（登入狀態還在），可以直接再抽一份
+    if (data.state === 'done' || data.state === 'error') {
+      againForm.hidden = false;
+    }
+
     if (data.state === 'done') {
       stopPolling();
       headingEl.textContent = '完成';
@@ -188,7 +193,6 @@
       } else {
         subtitleEl.textContent = '沒有找到可下載的資料。';
       }
-      finishBtn.textContent = '結束並回首頁';
     } else if (data.state === 'error') {
       stopPolling();
       headingEl.textContent = '執行中斷';
