@@ -135,6 +135,18 @@ def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
     ):
         options.add_argument(flag)
 
+    # 虎航 ISMS 的伺服器把境外雲端機房的連線直接擋在門外（連 TCP 都握不起來），
+    # 所以部署在 Zeabur 之類的雲端會連不到。若公司能提供一個「連得到虎航」的對外
+    # 代理（出口是台灣/被虎航接受的 IP），設 HTTPS_PROXY/HTTP_PROXY 環境變數，
+    # Chrome 就會走它 —— 跟 requests 走同一個代理，不必改程式。本機或公司網路內
+    # 直接跑時不設這個變數，就是直連。
+    proxy = (
+        os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+    )
+    if proxy:
+        options.add_argument(f"--proxy-server={proxy}")
+
     options.add_argument(f"--user-data-dir={profile_dir}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
 
