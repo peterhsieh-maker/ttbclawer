@@ -91,6 +91,17 @@ manager = SessionManager(
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# 虎航 ISMS 擋境外雲端 IP，部署在雲端（Zeabur）連不到虎航。這個變數設了就代表
+# 「這一台是連不到虎航的雲端門面」：首頁會把虎航報表功能導到這個對外網址（通常是
+# 公司網路機器上的 Cloudflare Tunnel 網址），同時把同樣擋雲端的新光三越藏起來。
+# 本機／公司網路那台不設這個變數，就一切照常直接跑。
+ISM_EXTERNAL_URL = os.environ.get("ISM_EXTERNAL_URL", "").strip()
+
+
+def _visible_market_keys() -> tuple[str, ...]:
+    """同業比價在這一台能跑的來源。雲端門面（有設 ISM_EXTERNAL_URL）連不到新光，藏起來。"""
+    return tuple(k for k in WEB_KEYS if not (ISM_EXTERNAL_URL and k == "skm"))
+
 
 def current_session():
     return manager.get(session.get("sid"))
@@ -127,11 +138,18 @@ def index():
         today=today.isoformat(),
         month_start=month_start,
         month_end=month_end,
+        external_ism_url=ISM_EXTERNAL_URL,
     )
 
 
 @app.route("/login", methods=["POST"])
 def login():
+    # 雲端門面連不到虎航，首頁已把登入表單藏起來、只留導向連結；這裡再擋一層，
+    # 萬一有人用舊書籤直接 POST 進來，也導回去而不是白開一顆連不到虎航的瀏覽器。
+    if ISM_EXTERNAL_URL:
+        flash("虎航報表功能請改用公司網路的網址（見首頁連結）")
+        return redirect(url_for("index"))
+
     username = (request.form.get("username") or "").strip()
     password = request.form.get("password") or ""
     job_type = request.form.get("job_type") or "loading"
@@ -793,7 +811,7 @@ def market():
     job = market_jobs.get(session.get("market_jid"))
     return render_template(
         "market.html",
-        sources=[SOURCES[k] for k in WEB_KEYS],
+        sources=[SOURCES[k] for k in _visible_market_keys()],
         active_jid=job.jid if job else "",
         prompt=ANALYSIS_PROMPT,
     )
@@ -805,9 +823,9 @@ def market_start():
     wanted = data.get("sources")
     if not isinstance(wanted, list):
         return jsonify({"error": "參數格式不正確"}), 400
-    # 照 WEB_KEYS 過一遍：同時完成「擋掉不認識的值」與「固定執行順序」。
-    # 只能在本機跑的來源（新光）不在裡面，從這裡送進來也會被濾掉。
-    keys = [k for k in WEB_KEYS if k in wanted]
+    # 照可見來源過一遍：同時完成「擋掉不認識的值」與「固定執行順序」。
+    # 只能在本機跑的來源（雲端門面上的新光）不在裡面，從這裡送進來也會被濾掉。
+    keys = [k for k in _visible_market_keys() if k in wanted]
     if not keys:
         return jsonify({"error": "請至少選一個來源"}), 400
 

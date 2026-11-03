@@ -9,6 +9,14 @@
 <div class="card">
   <h1>虎航報表下載</h1>
 
+{% if external_ism_url %}
+  <div class="ext-banner">
+    <p class="ext-title">要用虎航報表（裝載表／銷售詳情報表）請點這個網址 👇</p>
+    <a class="ext-link" href="{{ external_ism_url }}">{{ external_ism_url }}</a>
+    <p class="ext-note">這個網站連不到虎航，裝載表和銷售詳情報表要在公司網路的機器上跑；
+      點上面的網址就能登入使用。（採購物流部、同業比價在這裡可以直接用。）</p>
+  </div>
+{% else %}
   <div class="tabs" role="tablist">
     <button type="button" class="tab active" data-job="loading">裝載表</button>
     <button type="button" class="tab" data-job="sales">銷售詳情報表</button>
@@ -50,6 +58,7 @@
 
     <button type="submit" id="submit-btn">開始</button>
   </form>
+{% endif %}
 </div>
 
 <style>
@@ -67,6 +76,18 @@
   .tab:hover { color: var(--ink); }
   .tab.active { background: #fff; color: var(--brand); box-shadow: 0 1px 2px rgba(16,24,40,.1); }
   .hint { margin: 8px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+  .ext-banner {
+    margin: 16px 0 4px; padding: 18px 16px;
+    border: 1px solid #bcd9f5; border-radius: 10px; background: #eef6ff;
+  }
+  .ext-title { margin: 0 0 10px; font-size: 15px; font-weight: 600; color: var(--ink); }
+  .ext-link {
+    display: block; word-break: break-all; font-size: 15px; font-weight: 600;
+    color: var(--brand); text-decoration: none; padding: 10px 12px;
+    background: #fff; border: 1px solid var(--field-line); border-radius: 8px;
+  }
+  .ext-link:hover { background: #f3f8ff; }
+  .ext-note { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.7; }
   .range { display: flex; gap: 12px; }
   .range > div { flex: 1; }
   .check {
@@ -78,6 +99,10 @@
 
 <script>
 (function () {
+  // 雲端門面模式下登入表單整個不存在（只剩導向連結），這些元素會是 null，
+  // 後面的程式就不該跑，否則一進頁面就 ReferenceError。
+  if (!document.getElementById('login-form')) return;
+
   const userEl = document.getElementById('username');
   const rememberEl = document.getElementById('remember');
   const jobEl = document.getElementById('job_type');
