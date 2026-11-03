@@ -45,7 +45,10 @@ SOURCES: dict[str, Source] = {
             columns=PRODUCT_COLUMNS,
             numeric=("price",),
             crawl=skm.crawl,
-            web=False,   # 雲端 IP 被擋，只能在本機跑
+            # 新光三越擋的是雲端機房 IP。2026-11 系統改在公司網路的機器上跑
+            # （台灣 ISP，透過 Cloudflare Tunnel 對同事開放），這條線新光不擋，
+            # 所以把它開回網站。若哪天又搬回雲端被擋，改回 web=False 即可。
+            web=True,
         ),
         Source(
             key="everrich",
