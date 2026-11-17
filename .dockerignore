@@ -1,3 +1,7 @@
+# image 裡只需要網站跑起來要用到的東西。
+.git
+.gitignore
+.gitattributes
 __pycache__/
 *.py[cod]
 .venv/
@@ -5,6 +9,15 @@ venv/
 Dockerfile
 .dockerignore
 README.md
-Com.exe
+logs/
+# 執行檔（Com.exe、公司電腦開通道用的 cloudflared.exe）：Linux 容器裡跑不了，也用不到
+*.exe
+# 只在 Windows 公司電腦上用的啟動工具
+*.bat
+service.py
+# 原始的單機腳本與 VBS 只當對照，網站不 import；測試也不必進 image
+claw/
+compare/*.vbs
+tests/
 # 真實報表（公司實際庫存數字）。本機若放著這個資料夾，也不能進 image。
 虎航與ERP系統比對/

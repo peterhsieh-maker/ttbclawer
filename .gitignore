@@ -7,13 +7,17 @@ venv/
 __pycache__/
 *.py[cod]
 
-# 本機測試時 Flask 產生的東西
+# 本機執行時產生的東西：伺服器與通道的 log、通道目前的網址
 instance/
+logs/
 *.log
 
-# Com.exe 是建置產物，邏輯已經還原進 compare/com_tool.py，網站不需要它。
-# 30MB 的執行檔進 repo，每次部署都要多拉一份沒人會執行的東西。
-Com.exe
+# 執行檔一律不進 repo。
+# - Com.exe 是建置產物，邏輯已經還原進 compare/com_tool.py，網站不需要它。
+# - cloudflared.exe 是公司電腦上開對外通道用的（55MB），放在這個資料夾裡給
+#   service.py 找得到就好。2026-11 被誤 commit 過一次：每次部署都多拉 55MB，
+#   還把一個 Windows 執行檔塞進了 Linux image。
+*.exe
 
 # 手邊用來對格式的真實報表：裡面是公司實際的庫存數量與金額，不進 repo。
 ERP.XLSX
