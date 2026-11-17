@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block body %}
 <div class="card">
-  <h1 id="heading">正在下載 {{ target_date }} 的裝載表</h1>
+  <h1 id="heading">正在抓 {{ target_date }} 的{{ job_label }}</h1>
   <p class="sub" id="subtitle">完成後會自動開始下載，請保持此分頁開啟。</p>
 
   <div id="summary" class="summary" hidden></div>
@@ -29,18 +29,22 @@
   </form>
 
   <form id="again-form" action="{{ url_for('again') }}" method="get" hidden>
-    <button type="submit" class="ghost" id="again-btn">結束並回首頁</button>
+    <button type="submit" class="ghost">再抓一份（不必重新登入）</button>
+  </form>
+
+  <form id="finish-form" action="{{ url_for('finish') }}" method="post" hidden>
+    <button type="submit" class="ghost">結束並回首頁</button>
   </form>
 </div>
 
 <style>
   .progress-box { margin-bottom: 18px; }
   .progress-head {
-    display: flex; justify-content: space-between; align-items: baseline;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
     margin-bottom: 7px; font-size: 14px;
   }
   #progress-label { font-weight: 600; }
-  #progress-pct { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  #progress-pct { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; flex: none; }
   .bar {
     height: 9px; border-radius: 5px; background: #e3e8ee; overflow: hidden;
   }
@@ -50,20 +54,7 @@
   }
   .bar-fill.done { background: #067647; }
   .bar-fill.bad { background: var(--danger); }
-  /* 總筆數問不到時就不畫進度條，只留文字，免得畫一條永遠不動的假進度 */
-  .progress-box.no-bar .bar { display: none; }
-  .log {
-    margin: 0;
-    max-height: 340px;
-    overflow-y: auto;
-    padding: 14px;
-    background: #0f1b26;
-    color: #d6e2ee;
-    border-radius: 6px;
-    font: 13px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
-    white-space: pre-wrap;
-    word-break: break-all;
-  }
+  .log { max-height: 340px; }
   .summary {
     margin-bottom: 18px;
     padding: 14px;
@@ -84,20 +75,17 @@
   const downloadForm = document.getElementById('download-form');
   const debugForm = document.getElementById('debug-form');
   const againForm = document.getElementById('again-form');
+  const finishForm = document.getElementById('finish-form');
   const boxEl = document.getElementById('progress-box');
   const labelEl = document.getElementById('progress-label');
   const pctEl = document.getElementById('progress-pct');
   const fillEl = document.getElementById('bar-fill');
   const targetDate = {{ target_date | tojson }};
-  let timer = null;
+  let stopPolling = function () {};
   let downloadStarted = false;
 
-  function stopPolling() {
-    if (timer) { clearInterval(timer); timer = null; }
-  }
-
   // 跑完就自動存檔，不必等使用者按按鈕。忘記按的代價很重：閒置逾時後
-  // work_dir 會連同 zip 一起被刪掉（session_manager.destroy），只能整個重跑。
+  // 檔案會連同瀏覽器一起被回收（session_manager.destroy），只能整個重跑。
   //
   // 用看不見的 iframe，而不是 downloadForm.submit() 或 location.href ——
   // /download 在 session 已經被回收時回的是「導回首頁」的 redirect，那兩種
@@ -115,64 +103,62 @@
   function renderProgress(data) {
     const done = data.done || 0;
     const total = data.total || 0;
+    const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
 
-    if (total > 0) {
-      boxEl.classList.remove('no-bar');
-      const pct = Math.min(100, Math.round(done / total * 100));
-      labelEl.textContent = `${done}/${total} 筆`;
-      pctEl.textContent = pct + '%';
+    // 後端把「現在正在做什麼」直接講出來（查詢 TPE、匯出中 ...），照著顯示
+    if (data.state === 'running') {
+      labelEl.textContent = data.stage || '準備中 ...';
+      pctEl.textContent = total > 0 ? pct + '%' : '';
       fillEl.style.width = pct + '%';
-    } else {
-      // 日期篩選沒生效時問不到總數。硬掰一個分母只會讓進度條說謊，
-      // 所以改成只報已處理筆數。
-      boxEl.classList.add('no-bar');
-      labelEl.textContent = done > 0 ? `已處理 ${done} 筆` : '掃描中 ...';
-      pctEl.textContent = '總筆數未知';
-    }
-
-    if (data.state === 'done') {
+    } else if (data.state === 'done') {
+      labelEl.textContent = '完成';
+      pctEl.textContent = '100%';
       fillEl.style.width = '100%';
       fillEl.classList.add(data.failed.length ? 'bad' : 'done');
-      if (total === 0) labelEl.textContent = `完成，共 ${done} 筆`;
     } else if (data.state === 'error') {
+      // 還沒開始跑報表就出錯（例如密碼打錯）的話沒有進度可言，整條收起來
+      boxEl.hidden = total === 0;
+      labelEl.textContent = data.stage ? '中斷於：' + data.stage : '中斷';
+      pctEl.textContent = '';
+      fillEl.style.width = pct + '%';
       fillEl.classList.add('bad');
     }
+  }
+
+  // 完成時那一句總結。兩種報表「找到幾筆」的意思不同，分開講。
+  function summaryText(data) {
+    const failedNote = data.failed.length ? `　未完成：${data.failed.join('、')}` : '';
+    if (data.file_count === 0) {
+      return `${targetDate}：${data.failed.length ? '沒有產生檔案。' : '查無資料。'}${failedNote}`;
+    }
+    if (data.job_type === 'sales') {
+      return `${targetDate}：共 ${data.found} 筆銷售明細。${failedNote}`;
+    }
+    return `${targetDate}：共 ${data.found} 張裝載表，TPE／KHH 各一張工作表。${failedNote}`;
   }
 
   function render(data) {
     if (data.captures > 0) debugForm.hidden = false;
     renderProgress(data);
+    renderLog(logEl, data.logs);
 
-    if (data.logs && data.logs.length) {
-      // 只有內容變了才重寫，否則使用者往上捲的位置會一直被拉回去
-      const text = data.logs.join('\n');
-      if (logEl.textContent !== text) {
-        const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
-        logEl.textContent = text;
-        if (atBottom) logEl.scrollTop = logEl.scrollHeight;
-      }
-    }
+    if (data.state !== 'done' && data.state !== 'error') return;
 
-    // 跑完或出錯，瀏覽器都還留著（登入狀態還在），可以直接再抽一份
-    if (data.state === 'done' || data.state === 'error') {
-      againForm.hidden = false;
-    }
+    stopPolling();
+    // 瀏覽器還留著、而且還是登入狀態，才有「再抓一份」可言
+    againForm.hidden = !data.can_again;
+    finishForm.hidden = false;
 
     if (data.state === 'done') {
-      stopPolling();
       headingEl.textContent = '完成';
-      const failedNote = data.failed.length
-        ? `　未成功 ${data.failed.length} 筆：${data.failed.join(', ')}`
-        : '';
-      summaryEl.textContent =
-        `${targetDate}：找到 ${data.found} 筆，成功下載 ${data.downloaded} 筆。${failedNote}`;
+      summaryEl.textContent = summaryText(data);
       summaryEl.hidden = false;
       if (data.file_count > 0) {
         // /download 只有這兩種情況給得出東西（zip，或唯一的那個檔案），
         // 其餘會 abort(404)。不先問清楚就自動觸發，使用者會看到「已自動
         // 開始下載」但下載資料夾裡什麼都沒有。
         if (data.has_zip || data.file_count === 1) {
-          // 已經拿過檔案就別再自動觸發。下面那個 downloadStarted 只管得了
+          // 已經拿過檔案就別再自動觸發。上面那個 downloadStarted 只管得了
           // 同一次頁面載入內的重複觸發；從檔案清單或出錯現場按「回進度頁」
           // 回來是全新的頁面、旗標歸零，要靠伺服器記著的這個才擋得住。
           const already = data.downloaded_once;
@@ -193,10 +179,11 @@
       } else {
         subtitleEl.textContent = '沒有找到可下載的資料。';
       }
-    } else if (data.state === 'error') {
-      stopPolling();
+    } else {
       headingEl.textContent = '執行中斷';
-      subtitleEl.textContent = '請回首頁重新開始；持續失敗的話，把下面的訊息提供給管理者。';
+      subtitleEl.textContent = data.can_again
+        ? '可以直接再抓一次；持續失敗的話，把下面的訊息提供給管理者。'
+        : '請回首頁重新開始；持續失敗的話，把下面的訊息提供給管理者。';
       summaryEl.textContent = data.error || '發生未知錯誤';
       summaryEl.classList.add('bad');
       summaryEl.hidden = false;
@@ -204,24 +191,22 @@
   }
 
   async function poll() {
-    try {
-      const res = await fetch('{{ url_for("api_status") }}', { cache: 'no-store' });
-      if (res.status === 410) {
-        stopPolling();
-        headingEl.textContent = '連線已逾時';
-        subtitleEl.textContent = '閒置太久，瀏覽器已經被回收。請回首頁重新開始。';
-        boxEl.hidden = true;
-        return;
-      }
-      if (!res.ok) return;
-      render(await res.json());
-    } catch (e) {
-      // 網路暫時斷掉不必吵使用者，下一輪會自己補上
+    const res = await fetch('{{ url_for("api_status") }}', { cache: 'no-store' });
+    if (res.status === 410) {
+      stopPolling();
+      headingEl.textContent = '連線已逾時';
+      subtitleEl.textContent = '閒置太久，瀏覽器已經被回收。請回首頁重新開始。';
+      boxEl.hidden = true;
+      againForm.hidden = true;
+      downloadForm.hidden = true;
+      finishForm.hidden = false;
+      return;
     }
+    if (!res.ok) return;
+    render(await res.json());
   }
 
-  poll();
-  timer = setInterval(poll, 2000);
+  stopPolling = startPolling(poll, 1000);
 })();
 </script>
 {% endblock %}

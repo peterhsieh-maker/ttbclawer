@@ -1,5 +1,9 @@
 flask>=3.0
 gunicorn>=21.2
+# 公司電腦（Windows）上跑的正式伺服器。gunicorn 不支援 Windows，而 Flask 內建的
+# 是開發用伺服器；waitress 是純 Python、Windows 上能用的正式 WSGI 伺服器。
+# 容器裡走 gunicorn，用不到它，所以只在 Windows 上裝。
+waitress>=3.0; sys_platform == "win32"
 selenium>=4.20
 # 採購物流部的 CI／KZ 比對用。上限鎖住是有意義的：比對結果要跟原本的
 # Com.exe 一模一樣，而 pandas 的大版本改過 groupby／dtype 的預設行為。

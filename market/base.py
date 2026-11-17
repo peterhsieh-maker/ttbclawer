@@ -25,10 +25,28 @@ class SourceError(RuntimeError):
 BLOCK_STATUSES = (401, 403, 406, 429)
 
 
+class BlockedError(SourceError):
+    """對方照來源把我們擋下來了（狀態碼在 BLOCK_STATUSES 裡）。
+
+    四個站都用同一套判斷：被擋就立刻停手、不重試、不再打其餘的分類或品牌 ——
+    照 IP 擋的話後面只會一路擋到底，多打只是白等，也多惹對方一次。
+    """
+
+    def __init__(self, site: str, status: int, key: str = ""):
+        super().__init__(blocked_message(site, status, key))
+        self.status = status
+
+
 def http_status(exc) -> int | None:
     """從 requests 的例外裡取出 HTTP 狀態碼；不是 HTTP 錯誤就回 None。"""
     resp = getattr(exc, "response", None)
     return getattr(resp, "status_code", None)
+
+
+def check_blocked(site: str, status: int | None, key: str = "") -> None:
+    """狀態碼屬於「被擋下」那一類就丟 BlockedError，其餘什麼都不做。"""
+    if status in BLOCK_STATUSES:
+        raise BlockedError(site, status, key)
 
 
 def blocked_message(site: str, status: int, key: str = "") -> str:

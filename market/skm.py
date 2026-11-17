@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from .base import BLOCK_STATUSES, SourceError, blocked_message, http_status
+from .base import BLOCK_STATUSES, BlockedError, SourceError, http_status
 
 BASE = "https://online.skm.com.tw"
 MAX_WORKERS = 8          # 同時併發數
@@ -183,7 +183,7 @@ def crawl(rep) -> list[dict]:
             rep.step()
 
     if blocked and not all_rows:
-        raise SourceError(blocked_message("新光三越", blocked, "skm"))
+        raise BlockedError("新光三越", blocked, "skm")
     if failed == len(LINKS):
         # 全部分類都失敗、又不是被擋 —— 那就真的是站台結構變了
         raise SourceError("新光三越所有分類都抓取失敗，站台結構可能已改版")

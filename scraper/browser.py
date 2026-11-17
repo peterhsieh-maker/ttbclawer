@@ -1,24 +1,34 @@
-"""建立 headless Chrome driver（雲端部署版）。
+"""建立 headless Chrome driver，並看管這個 process 用到的暫存資料夾。
 
-與單機版 clawpdf.py 的差別：
+三件事：
 
-- 一律 headless：容器裡沒有螢幕，--start-maximized 沒有意義。
-- 每個 session 一個獨立的 user-data-dir：網站上會有多個使用者各自用自己的
-  帳號登入，共用 profile 會讓 A 拿到 B 的登入狀態。用完即刪。
-- 下載路徑改用 CDP 指定：headless 模式下 prefs 的 download.default_directory
-  常常不生效，Browser.setDownloadBehavior 才可靠。
+- 一律 headless、每個 session 一個獨立的 user-data-dir：網站上會有多個使用者各自用
+  自己的帳號登入，共用 profile 會讓 A 拿到 B 的登入狀態。
+- 下載路徑用 CDP 指定：headless 模式下 prefs 的 download.default_directory 常常
+  不生效，Browser.setDownloadBehavior 才可靠。
+- 暫存資料夾有主人。每個 process 一個 run 資料夾並握著它的鎖；process 被強制結束
+  時 Chrome 不會跟著走（Windows 不會連帶砍子行程），下次啟動時看到「鎖放掉了的
+  run 資料夾」就知道是孤兒，連同還掛在上面的 Chrome 一起收掉。2026-11 實際發生過：
+  一顆沒人管的 headless Chrome 佔著 380MB 記憶體跑了兩個星期，暫存區堆了 600MB。
 """
 
-import hashlib
+import logging
 import os
+import secrets
 import shutil
+import signal
+import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
+
+log = logging.getLogger(__name__)
 
 # 用 Dockerfile 部署時，Chrome / chromedriver 由 apt 裝在固定路徑，用環境變數
 # 指過去就不必讓 Selenium Manager 在執行期上網抓驅動。兩者都沒設時（例如
@@ -26,85 +36,210 @@ from selenium.webdriver.chrome.service import Service
 CHROME_BIN = os.environ.get("CHROME_BIN")
 CHROMEDRIVER_PATH = os.environ.get("CHROMEDRIVER_PATH")
 
-
-# 每個帳號一個固定的瀏覽器資料夾。ISM 的「記住這台裝置」是存在 profile 裡的
-# cookie／localStorage，每次都用全新的暫存 profile 就等於每次都是新裝置，
-# 所以才會每次登入都要重新輸入郵件驗證碼。
-#
-# 預設放在系統暫存區：容器重新部署就沒了（那次要重驗一次），可以接受。
-# 想跨部署保留的話，在 Zeabur 掛一個 Volume 並把 PROFILE_DIR 指過去。
+# SECRET_KEY 檔放的位置（見 app._secret_key）。新版虎航 ISMS 沒有「記住這台裝置」，
+# 瀏覽器 profile 不再放這裡 —— 每個 session 用完即刪的那份在下面的 run 資料夾裡。
 PROFILE_ROOT = Path(
     os.environ.get("PROFILE_DIR") or (Path(tempfile.gettempdir()) / "ism_profiles")
 )
 
-# 同一顆 profile 不能同時被兩個 Chrome 開啟（會壞掉），所以要記錄誰正在用。
-_profiles_in_use: set[str] = set()
-_profiles_lock = threading.Lock()
+# 所有 process 的 run 資料夾都放在這底下，一個 process 一個 run-<pid>-<亂數>。
+RUNTIME_BASE = Path(tempfile.gettempdir()) / "ttb_web_runtime"
+_LOCK_NAME = "owner.lock"
+# 沒有鎖檔的 run 資料夾可能是別的 process 剛建好、還來不及上鎖；這麼新的先不碰。
+_FRESH_SECONDS = 120
+
+_run_dir: Path | None = None
+_run_lock = None            # 握著鎖的檔案物件；放掉（或 process 結束）＝解鎖
+_run_guard = threading.Lock()
+
+# Selenium Manager 找到的 chromedriver 路徑。每開一顆瀏覽器都重找一次要多花
+# 0.3～1.5 秒（實測），而答案在 Chrome 更新之前都不會變，所以記下來沿用。
+_driver_path_cache: str | None = None
 
 
-def profile_key(username: str) -> str:
-    """帳號 → 資料夾名稱。用雜湊，不把帳號原文寫進路徑裡。"""
-    return hashlib.sha256(username.strip().lower().encode("utf-8")).hexdigest()[:24]
+# ---------- 暫存資料夾與它的主人 ----------
 
 
-def acquire_user_profile(username: str) -> tuple[Path, str | None]:
-    """借出這個帳號專用的持久 profile。
+def _try_lock(path: Path):
+    """對 path 取得獨占鎖。拿到回傳檔案物件（要一直留著），拿不到回 None。
 
-    回傳 (資料夾, 佔用鍵)。佔用鍵是 None 表示該帳號已經有另一個工作在跑，
-    這次改用一次性的暫存 profile —— 兩個 Chrome 共用同一個 user-data-dir 會
-    出問題，寧可讓這次多驗一次碼。
-    """
-    key = profile_key(username)
-    with _profiles_lock:
-        if key in _profiles_in_use:
-            return create_temp_profile_dir(), None
-        _profiles_in_use.add(key)
-
-    path = PROFILE_ROOT / key
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        release_user_profile(key)
-        return create_temp_profile_dir(), None
-    return path, key
-
-
-def profile_has_state(path: Path) -> bool:
-    """這顆 profile 之前用過嗎（裡面有沒有存下登入痕跡）。
-
-    剛建好的空資料夾回 False，用過的回 True。用來在 log 上直接講清楚
-    「這次有沒有沿用上次的登入狀態」—— 持久化一旦又失效，看 log 就知道。
+    用作業系統的檔案鎖而不是「寫一個 pid 進去」：process 不管怎麼死，鎖都會被
+    系統放掉，也不會有 pid 被別人重複使用而誤判的問題。
     """
     try:
-        return any(path.iterdir())
+        f = open(path, "a+b")
     except OSError:
-        return False
+        return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
-def release_user_profile(key: str | None) -> None:
-    """把持久 profile 還回去（資料夾保留，下次同一個帳號再用）。"""
-    if not key:
-        return
-    with _profiles_lock:
-        _profiles_in_use.discard(key)
+def run_dir() -> Path:
+    """這個 process 專用的暫存根目錄。第一次用到才建，並握住它的鎖直到結束。"""
+    global _run_dir, _run_lock
+    with _run_guard:
+        if _run_dir is None:
+            RUNTIME_BASE.mkdir(parents=True, exist_ok=True)
+            d = RUNTIME_BASE / f"run-{os.getpid()}-{secrets.token_hex(4)}"
+            d.mkdir()
+            _run_lock = _try_lock(d / _LOCK_NAME)
+            _run_dir = d
+        return _run_dir
 
 
-def create_temp_profile_dir() -> Path:
-    """一次性的暫存 profile（自我檢測、或持久 profile 正被佔用時用）。"""
-    return Path(tempfile.mkdtemp(prefix="tigerair_profile_"))
+def create_session_dir(tag: str) -> Path:
+    """替一個 session 開一個全新的資料夾（profile、下載檔都放裡面，用完整個刪）。"""
+    d = run_dir() / f"s-{tag}-{secrets.token_hex(3)}"
+    d.mkdir(parents=True)
+    return d
 
 
-# 舊名字，讓既有呼叫端（/selftest）不用改
-create_profile_dir = create_temp_profile_dir
+def rmtree_retry(path: Path | None, attempts: int = 6, delay: float = 0.4) -> bool:
+    """刪資料夾，刪不掉就等一下再試。回傳最後有沒有刪乾淨。
 
-
-def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
-    """建立 headless Chrome。
-
-    Args:
-        profile_dir: 這次 session 專用的 user-data-dir。
-        download_dir: PDF 落地資料夾。
+    Windows 上 Chrome 剛關掉的那一瞬間，profile 裡的檔案還被握著，馬上刪會漏。
     """
+    if path is None:
+        return True
+    for i in range(attempts):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return True
+        time.sleep(delay * (i + 1))
+    return not path.exists()
+
+
+def kill_processes_matching(token: str) -> int:
+    """砍掉命令列裡含有 token 的 chrome／chromedriver，回傳砍了幾個。
+
+    token 是暫存資料夾的名字（含亂數，夠獨特）：我們開的 Chrome 命令列裡一定有
+    --user-data-dir=<那個資料夾>，chromedriver 則有 --log-path。不靠 pid ——
+    主人已經死了，pid 無從得知，而且可能早被別的程式拿去用。
+    """
+    if not token or len(token) < 8:
+        return 0   # 太短的字串可能誤中別人的行程，寧可不砍
+    try:
+        pids = find_processes(BROWSER_IMAGES, token)
+        if not pids:
+            return 0
+        if os.name == "nt":
+            args = [str(_system32("taskkill.exe")), "/F"]
+            for pid in pids:
+                args += ["/PID", str(pid)]
+            subprocess.run(args, capture_output=True, timeout=60, creationflags=_NO_WINDOW)
+        else:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        return len(pids)
+    except Exception:
+        log.exception("清理殘留的 Chrome 時出錯（token=%s）", token)
+        return 0
+
+
+BROWSER_IMAGES = ("chrome.exe", "chromedriver.exe")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _system32(name: str) -> Path:
+    """系統工具的完整路徑。不靠 PATH：實際遇過 PATH 裡沒有 PowerShell 資料夾的環境。"""
+    root = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
+    return root / name
+
+
+def _powershell() -> str:
+    exe = _system32(r"WindowsPowerShell\v1.0\powershell.exe")
+    return str(exe) if exe.exists() else (shutil.which("powershell") or shutil.which("pwsh") or "powershell")
+
+
+def find_processes(images: tuple[str, ...], token: str) -> list[int]:
+    """找出命令列含有 token 的行程（Windows 上限定在 images 這幾個執行檔名稱）。"""
+    if os.name != "nt":
+        return _find_processes_posix(token)
+    # token 走環境變數傳進去，不拼進指令字串，路徑裡有引號也不會出事
+    names = " OR ".join(f"Name='{n}'" for n in images)
+    script = (
+        "$t=$env:TTB_FIND_TOKEN; "
+        f"Get-CimInstance Win32_Process -Filter \"{names}\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($t) } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    out = subprocess.run(
+        [_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "TTB_FIND_TOKEN": token},
+        capture_output=True, text=True, timeout=90, creationflags=_NO_WINDOW,
+    )
+    return [int(x) for x in (out.stdout or "").split() if x.isdigit()]
+
+
+def _find_processes_posix(token: str) -> list[int]:
+    found = []
+    me = os.getpid()
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            pid = int(entry.name)
+            if pid == me:
+                continue
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except (OSError, ValueError):
+            continue
+        if token in cmdline and "chrom" in cmdline:
+            found.append(pid)
+    return found
+
+
+def sweep_stale_runs() -> int:
+    """把「主人已經不在」的 run 資料夾收掉，連同還掛在上面的 Chrome。回傳收了幾個。
+
+    啟動時跑一次。別的 process 還握著鎖的資料夾一律不碰，所以同一台機器上
+    開兩份（例如正式的跟測試的）也不會互砍。
+    """
+    removed = 0
+    try:
+        candidates = [d for d in RUNTIME_BASE.glob("run-*") if d.is_dir()]
+    except OSError:
+        return 0
+    for d in candidates:
+        if d == _run_dir:
+            continue
+        lock_path = d / _LOCK_NAME
+        try:
+            if not lock_path.exists():
+                if time.time() - d.stat().st_mtime < _FRESH_SECONDS:
+                    continue
+            else:
+                held = _try_lock(lock_path)
+                if held is None:
+                    continue          # 主人還活著
+                held.close()          # 先放手，不然 Windows 上刪不掉這個檔
+        except OSError:
+            continue
+        killed = kill_processes_matching(d.name)
+        ok = rmtree_retry(d)
+        removed += 1
+        log.info("清掉沒人管的暫存資料夾 %s（砍掉 %d 個殘留行程，%s）",
+                 d.name, killed, "已刪除" if ok else "還有檔案刪不掉")
+    return removed
+
+
+# ---------- 瀏覽器 ----------
+
+
+def _options(profile_dir: Path, download_dir: Path) -> Options:
     options = Options()
 
     # 容器環境必要的旗標：沒有 --no-sandbox 會直接啟動失敗；共享記憶體只有
@@ -151,18 +286,16 @@ def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
 
     # 語言鎖成繁中。容器的預設語系是 en-US，這個站會照瀏覽器語言決定介面，
-    # 而所有選擇器都是照中文介面寫的（本機之所以正常，是因為 chrome_profile
-    # 記住了偏好）。沒有這行的話整站會是英文，欄位標題全部對不上。
+    # 而所有選擇器都是照中文介面寫的。沒有這行的話整站會是英文，欄位標題全部對不上。
     options.add_argument("--lang=zh-TW")
 
-    download_dir.mkdir(parents=True, exist_ok=True)
     options.add_experimental_option(
         "prefs",
         {
             "download.default_directory": str(download_dir),
             "download.prompt_for_download": False,
             "download.directory_upgrade": True,
-            "plugins.always_open_pdf_externally": True,  # PDF 直接下載，不用內建檢視器開
+            "plugins.always_open_pdf_externally": True,
             # 跟 --lang 一起把 Accept-Language 也帶成繁中，兩條路都堵住
             "intl.accept_languages": "zh-TW,zh,en-US,en",
         },
@@ -170,9 +303,52 @@ def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
 
     if CHROME_BIN:
         options.binary_location = CHROME_BIN
+    return options
 
-    service = Service(executable_path=CHROMEDRIVER_PATH) if CHROMEDRIVER_PATH else None
-    driver = webdriver.Chrome(options=options, service=service)
+
+def _service(profile_dir: Path, driver_path: str | None) -> Service:
+    # --log-path 有兩個用處：Chrome 起不來時有 log 可看；更重要的是讓 chromedriver
+    # 的命令列裡也帶著這個 session 的資料夾名字，主人死掉時收得到它（見 sweep）。
+    args = [f"--log-path={profile_dir.parent / 'chromedriver.log'}"]
+    if driver_path:
+        return Service(executable_path=driver_path, service_args=args)
+    return Service(service_args=args)
+
+
+def create_driver(profile_dir: Path, download_dir: Path) -> webdriver.Chrome:
+    """建立 headless Chrome。
+
+    Args:
+        profile_dir: 這次 session 專用的 user-data-dir。
+        download_dir: 匯出檔落地的資料夾。
+    """
+    global _driver_path_cache
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    download_dir.mkdir(parents=True, exist_ok=True)
+
+    cached = None if CHROMEDRIVER_PATH else _driver_path_cache
+    try:
+        driver = webdriver.Chrome(
+            options=_options(profile_dir, download_dir),
+            service=_service(profile_dir, CHROMEDRIVER_PATH or cached),
+        )
+    except WebDriverException:
+        if not cached:
+            raise
+        # 記下來的 chromedriver 不能用了 —— 最常見是 Chrome 自動更新過、版本對不上。
+        # 忘掉它，讓 Selenium Manager 重新找一次相符的。
+        log.warning("沿用的 chromedriver 啟動失敗，改讓 Selenium Manager 重新找", exc_info=True)
+        _driver_path_cache = None
+        driver = webdriver.Chrome(
+            options=_options(profile_dir, download_dir),
+            service=_service(profile_dir, None),
+        )
+
+    if not CHROMEDRIVER_PATH:
+        path = getattr(driver.service, "path", None)
+        if path and os.path.isfile(path):
+            _driver_path_cache = path
+
     driver.set_page_load_timeout(60)
     set_download_dir(driver, download_dir)
     return driver
@@ -193,15 +369,31 @@ def set_download_dir(driver, folder: Path) -> None:
         )
 
 
-def quit_driver(driver, profile_dir: Path | None = None, delete: bool = True) -> None:
-    """關掉瀏覽器；任一步失敗都不該讓呼叫端爆掉。
+def quit_driver(driver) -> bool:
+    """關掉瀏覽器；任一步失敗都不該讓呼叫端爆掉。回傳有沒有正常關掉。
 
-    delete=False 用在持久 profile —— 那個資料夾就是「記住這台裝置」的憑據，
-    刪掉的話下次又要重新驗證碼，等於白做。
+    注意這一步在 Windows 上要將近 3 秒（Selenium 會等 chromedriver 的埠真的關閉），
+    所以呼叫端一律放在背景執行緒做，不要卡在 HTTP request 裡。
     """
+    if driver is None:
+        return True
     try:
         driver.quit()
+        return True
     except Exception:
-        pass
-    if delete and profile_dir is not None:
-        shutil.rmtree(profile_dir, ignore_errors=True)
+        log.warning("關閉瀏覽器時出錯", exc_info=True)
+        return False
+
+
+def destroy_session_dir(driver, session_dir: Path | None) -> None:
+    """關瀏覽器、刪掉這個 session 的整個資料夾。正常關不掉就直接砍行程再刪。"""
+    clean = quit_driver(driver)
+    if session_dir is None:
+        return
+    if clean and rmtree_retry(session_dir, attempts=4):
+        return
+    # 走到這裡表示瀏覽器沒有乖乖關掉（當掉、或 chromedriver 已經不在），
+    # 檔案還被握著。照資料夾名字把殘留的行程找出來砍掉，再刪一次。
+    killed = kill_processes_matching(session_dir.name)
+    if not rmtree_retry(session_dir):
+        log.warning("暫存資料夾刪不乾淨：%s（已砍 %d 個殘留行程）", session_dir, killed)

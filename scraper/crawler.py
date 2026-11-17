@@ -12,8 +12,9 @@ Kendo UI（ASP.NET MVC）的 ISMS-銷售管理系統，網址、登入方式、�
    fill_credentials() 先填帳密並停住等使用者看驗證碼，submit_captcha() 再送出。
 
 2. **報表改成「查詢 → 匯出 Excel」**，不再是逐筆下載 PDF。裝載表的「裝載站別」
-   只能單選（TPE／KHH），所以兩站各查一次、各匯出一個 xlsx，再合併成一個檔、
-   兩張工作表。銷售詳情報表的站別有「全部」，一次就涵蓋兩站。
+   只能單選（TPE／KHH），而匯出會忽略站別、一次給兩站，所以兩站各查一次記下
+   裝載表編號、匯出一次，再照編號切成兩張工作表（見 LoadingCrawler）。
+   銷售詳情報表的站別有「全部」，一次就涵蓋兩站。
 
 狀態綁在實例上（不是模組全域），因為網站上多個使用者會同時各跑各的。
 """
@@ -36,7 +37,11 @@ from selenium.common.exceptions import (
     UnexpectedAlertPresentException,
 )
 
-BASE_URL = "https://posisms.tigerairtw.com/P25184W01"
+# ISMS_BASE_URL 只給自動測試用：把爬蟲指到本機的模擬站台（tests/fake_isms.py），
+# 不必真的登入虎航就能把整條流程跑過一遍。正式環境不要設。
+BASE_URL = (
+    os.environ.get("ISMS_BASE_URL") or "https://posisms.tigerairtw.com/P25184W01"
+).rstrip("/")
 LOGIN_URL = BASE_URL + "/"
 HOME_URL = BASE_URL + "/Home/Index"
 LOADING_URL = BASE_URL + "/SMSW0501/Index"   # 裝載表狀態查詢
@@ -54,10 +59,21 @@ MAX_CAPTURES = int(os.environ.get("MAX_CAPTURES", "6"))
 POS_STATUS_VALUE = "1"   # 0=未下載 1=已下載未上傳 2=已上傳
 DFC_STATUS_VALUE = "0"   # 0=有效 9=無效
 STATIONS = ("TPE", "KHH")
+# 實際查詢的順序：TPE 放最後。匯出鈕要在「grid 有資料」時按才有反應，而 TPE
+# 幾乎每天都有班 —— 最後查它，查完畫面就已經是可以匯出的狀態，不必為了匯出
+# 再多查一輪（每輪要重新載入頁面、開對話框、等資料，大約 5～7 秒）。
+QUERY_ORDER = ("KHH", "TPE")
+
+# 等匯出檔落地時多久看一次資料夾
+DOWNLOAD_POLL_SECONDS = 0.2
 
 
 class LoginError(RuntimeError):
     """登入流程走不下去（帳密錯、找不到欄位、連不上等）。"""
+
+
+class SessionExpired(LoginError):
+    """虎航那邊的登入已經過期，開報表頁被導回登入頁。這顆瀏覽器不能再沿用了。"""
 
 
 class CaptchaRejected(RuntimeError):
@@ -69,14 +85,23 @@ class RunResult:
     """一次任務的進度與結果。run() 一開始就建立，過程中持續更新，進度頁即時讀它。"""
 
     target_date: str
-    total: int = 0
+    total: int = 0        # 這份報表總共幾個步驟（進度條的分母）
+    step: int = 0         # 做完幾個步驟
+    stage: str = ""       # 現在正在做什麼，進度頁直接顯示這句
     found: int = 0        # 找到幾筆資料（裝載表＝兩站的裝載表張數合計）
-    downloaded: int = 0   # 成功產出幾份（站別數）
+    downloaded: int = 0   # 產出幾個檔
     failed: list[str] = field(default_factory=list)
 
     @property
     def done(self) -> int:
-        return self.downloaded + len(self.failed)
+        return self.step
+
+    def begin(self, stage: str) -> None:
+        """開始做下一個步驟。"""
+        self.stage = stage
+
+    def finish_step(self) -> None:
+        self.step = min(self.step + 1, self.total) if self.total else self.step + 1
 
 
 def _fmt_date(target: str) -> tuple[int, int, int]:
@@ -280,14 +305,14 @@ class TigerCrawler:
         # 連續抽多份時共用同一次登入；萬一伺服器端 session 已逾時，開報表頁會被
         # 導回登入頁。這時明確告訴使用者要重新登入，而不是丟一個含糊的逾時訊息。
         if self.driver.find_elements(By.ID, "PW"):
-            raise LoginError("登入階段已逾時，請回首頁重新登入")
+            raise SessionExpired("登入階段已逾時，請回首頁重新登入")
         try:
             WebDriverWait(self.driver, QUERY_TIMEOUT).until(
                 EC.element_to_be_clickable((By.ID, search_btn_id))
             )
         except TimeoutException as exc:
             if self.driver.find_elements(By.ID, "PW"):
-                raise LoginError("登入階段已逾時，請回首頁重新登入") from exc
+                raise SessionExpired("登入階段已逾時，請回首頁重新登入") from exc
             self.capture("報表頁載入逾時")
             raise LoginError("報表頁載入逾時，請確認帳號是否有這個功能的權限") from exc
         # 等頁面完全就緒：按鈕雖然看得到，但 Kendo 的點擊處理器是在 document.ready
@@ -312,13 +337,26 @@ class TigerCrawler:
         剛導完頁、或剛匯出完，Kendo 的按鈕點擊處理器可能還沒綁上，這一下點了
         不會有反應。所以用「點一下→等幾秒→沒出現就再點」的重試，而不是點一次
         就死等 —— 後者會白白卡滿整個逾時。
+
+        第一下用一般的點擊（跟真人一樣走滑鼠事件）。沒反應的話，重試時改成直接
+        在頁面裡呼叫按鈕的 click()：headless Chrome 在畫面沒有重繪時會把剛導完頁
+        的滑鼠事件整個吞掉（頁面連 mousedown 都收不到，實測過），那種情況再點
+        幾次滑鼠都一樣，換一條路才過得去。兩種點法觸發的是同一個處理器。
         """
         deadline = time.time() + QUERY_TIMEOUT
+        attempt = 0
         while time.time() < deadline:
             if self._dialog_open():
                 return
+            attempt += 1
             try:
-                self.driver.find_element(By.ID, search_btn_id).click()
+                if attempt % 2:
+                    self.driver.find_element(By.ID, search_btn_id).click()
+                else:
+                    self.driver.execute_script(
+                        "var b=document.getElementById(arguments[0]); if(b) b.click();",
+                        search_btn_id,
+                    )
             except Exception:
                 pass
             try:
@@ -400,18 +438,37 @@ class TigerCrawler:
             pass
 
     def _export(self, export_btn_id: str) -> Optional[Path]:
-        """按「匯出」並等 xlsx 落地，回傳檔案路徑；逾時沒檔案回 None。"""
+        """按「匯出」並等 xlsx 落地，回傳檔案路徑；逾時沒檔案回 None。
+
+        「落地」的判斷是：這次新出現的 xlsx、旁邊沒有還在寫的 .crdownload、
+        而且連續兩次看到的大小相同且不是 0。只看「檔名出現了」會有極短的空窗
+        讀到還沒寫完的檔；多等一輪（0.2 秒）就能確定。
+        """
         self._set_download_dir()
-        before = {f for f in self.download_dir.iterdir()}
+        before = set(self.download_dir.iterdir())
         self.driver.find_element(By.ID, export_btn_id).click()
-        for _ in range(DOWNLOAD_TIMEOUT):
-            time.sleep(1)
-            new = [
-                f for f in set(self.download_dir.iterdir()) - before
-                if f.suffix.lower() == ".xlsx" and not f.name.endswith(".crdownload")
-            ]
-            if new:
-                return new[0]
+
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        sizes: dict[Path, int] = {}
+        while time.monotonic() < deadline:
+            time.sleep(DOWNLOAD_POLL_SECONDS)
+            try:
+                new = set(self.download_dir.iterdir()) - before
+            except OSError:
+                continue
+            if any(f.name.endswith(".crdownload") for f in new):
+                sizes.clear()      # Chrome 還在寫，等它改名成正式檔名
+                continue
+            for f in sorted(new):
+                if f.suffix.lower() != ".xlsx":
+                    continue
+                try:
+                    size = f.stat().st_size
+                except OSError:
+                    continue
+                if size > 0 and sizes.get(f) == size:
+                    return f
+                sizes[f] = size
         return None
 
 
@@ -423,10 +480,12 @@ class LoadingCrawler(TigerCrawler):
     這三個篩選則有生效。而匯出的檔案本身「沒有站別欄位」。
 
     使用者要分站別的兩張工作表，所以流程是：
-      1. 查 TPE，讀回它所有「裝載表編號」；再查 KHH，讀回它的。（兩站無重疊）
+      1. 查 KHH，讀回它所有「裝載表編號」；再查 TPE，讀回它的。（兩站無重疊）
       2. 匯出一次（內容是兩站合集的巢狀表：每張裝載表一列主資料＋底下車櫃明細）。
       3. 照每張裝載表的「裝載表編號」屬於哪一站，把巢狀表切成 TPE、KHH 兩張工作表。
     已驗證：匯出的裝載表編號集合＝TPE∪KHH，可完美切分、不多不少。
+
+    先查 KHH 再查 TPE 是為了省一輪查詢，理由見 QUERY_ORDER。
     """
 
     # 匯出檔的欄位位置（第 0 欄＝航班起飛日期，第 2 欄＝裝載表編號）
@@ -470,15 +529,19 @@ class LoadingCrawler(TigerCrawler):
 
     def run(self, target_date: str, should_stop: Callable[[], bool] = lambda: False) -> RunResult:
         """抓 target_date（YYYY-MM-DD）當天 TPE＋KHH 的裝載表，輸出兩張工作表的 xlsx。"""
-        result = RunResult(target_date=target_date, total=1)
+        # 四個步驟：查兩站、匯出、切分。進度頁的進度條照這個走。
+        result = RunResult(target_date=target_date, total=len(QUERY_ORDER) + 2)
         self.result = result
         self.log(f"航班起飛日期：{target_date}")
 
         # 先各查一次，記下每站的裝載表編號
         station_ids: dict[str, set[str]] = {}
-        for station in STATIONS:
+        # 畫面上的 grid 現在是哪一站的查詢結果；查詢失敗時狀態不明，記成 None
+        on_screen: Optional[str] = None
+        for station in QUERY_ORDER:
             if should_stop():
                 return result
+            result.begin(f"查詢 {station} 當天的裝載表 ...")
             try:
                 total, ids = self._query(station, target_date)
             except LoginError:
@@ -487,19 +550,28 @@ class LoadingCrawler(TigerCrawler):
                 self.log(f"　✗ {station} 查詢出錯：{type(e).__name__}: {e}")
                 self.capture(f"{station} 查詢出錯")
                 result.failed.append(station)
+                on_screen = None
+                result.finish_step()
                 continue
             station_ids[station] = ids
+            on_screen = station
             self.log(f"　{station}：當天 {max(total, 0)} 張")
+            result.finish_step()
 
         trigger = next((s for s in STATIONS if station_ids.get(s)), None)
         if trigger is None:
             self.log("當日兩站都查無資料")
+            result.begin("")
             return result
         if should_stop():
             return result
 
-        # 匯出要在「grid 有資料」時按才會動；重新查一次有資料的站來確保這點
-        self._query(trigger, target_date)
+        # 匯出要在「grid 有資料」時按才會動。最後查的那一站有資料的話，畫面現在
+        # 就是這個狀態，直接匯出；否則（那一站當天沒班、或查詢出錯）重查一次
+        # 有資料的站。
+        result.begin("匯出中（一次含兩站全部）...")
+        if on_screen is None or not station_ids.get(on_screen):
+            self._query(trigger, target_date)
         self.log("　兩站都查完，開始匯出（匯出含兩站全部）...")
         path = self._export("ExportButton")
         if path is None:
@@ -507,7 +579,9 @@ class LoadingCrawler(TigerCrawler):
             self.capture("匯出沒產生檔案")
             result.failed.append("匯出失敗")
             return result
+        result.finish_step()
 
+        result.begin("把匯出檔切成 TPE／KHH 兩張工作表 ...")
         out_path = self.download_dir / f"裝載表_{_date_compact(target_date)}.xlsx"
         counts, unknown, total_sheets = self._split_by_station(
             path, out_path, target_date, station_ids
@@ -525,6 +599,8 @@ class LoadingCrawler(TigerCrawler):
             self.log(f"　⚠ 有 {len(unknown)} 張判不出站別，已放進 TPE 分頁：{'、'.join(unknown)}")
         result.found = total_sheets
         result.downloaded = 1
+        result.finish_step()
+        result.begin("")
         self.log(f"完成，已產出 {out_path.name}（TPE／KHH 兩張工作表）")
         return result
 

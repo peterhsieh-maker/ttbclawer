@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}發生錯誤{% endblock %}
+{% block body %}
+<div class="card">
+  <h1>{{ message }}</h1>
+  <p class="sub">錯誤代碼 {{ code }}</p>
+
+  <form action="{{ url_for('index') }}" method="get">
+    <button type="submit">回首頁</button>
+  </form>
+</div>
+{% endblock %}

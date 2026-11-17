@@ -80,7 +80,7 @@ SOURCES: dict[str, Source] = {
     )
 }
 
-# 網站上看得到、按得動的（新光不在裡面）
+# 網站上看得到、按得動的（web=False 的來源不在裡面，只能用 market/local.py 跑）
 WEB_KEYS = tuple(k for k, s in SOURCES.items() if s.web)
 # 全部，包含只能在本機跑的。market/local.py 與連線診斷用這個。
 ALL_KEYS = tuple(SOURCES)

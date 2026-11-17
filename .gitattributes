@@ -4,3 +4,6 @@
 # compare/華航庫存彙整.vbs 是 UTF-16 的原始桌機腳本，只當對照用。
 # 明講是二進位：換行一旦被轉成 LF，Windows Script Host 就讀不了它。
 *.vbs -text
+# .bat 只在 Windows 上雙擊執行，cmd.exe 遇到只有 LF 的批次檔會出怪事（標籤找不到、
+# 整行被吃掉），所以這幾個反過來固定用 CRLF。
+*.bat text eol=crlf

@@ -3,13 +3,12 @@
 跟裝載表同一套登入與查詢匯出流程（繼承 TigerCrawler），差別只在這一頁：
 
 - 查詢條件的「裝載站別」有「全部」（值空字串），一次就涵蓋 TPE＋KHH，不必分兩次。
-- 日期是「航班日期」的起～迄區間；照使用者需求只抓單日，所以起訖都設成同一天。
+- 日期是「航班日期」的起～迄區間（預設當月一號 ~ 今天，起訖同一天就是單日）。
 - 匯出是單一扁平工作表（欄位 Date, FlightNo, ... TWD, USD, ORG），直接拿來用、不合併。
 """
 
 import shutil
 from datetime import date
-from pathlib import Path
 from typing import Callable
 
 from .crawler import SALES_URL, RunResult, TigerCrawler, _date_compact, _fmt_date
@@ -26,16 +25,18 @@ class SalesCrawler(TigerCrawler):
 
     def run(self, date_from: str, date_to: str,
             should_stop: Callable[[], bool] = lambda: False) -> RunResult:
-        """下載 date_from ~ date_to 的銷售詳情報表（通常起訖同一天）。"""
+        """下載 date_from ~ date_to 的銷售詳情報表（起訖同一天就是單日）。"""
         same_day = date_from == date_to
         label = date_from if same_day else f"{date_from} ~ {date_to}"
-        result = RunResult(target_date=label, total=1)
+        # 兩個步驟：查詢、匯出
+        result = RunResult(target_date=label, total=2)
         self.result = result
         self.log(f"銷售詳情報表：{label}")
 
         if should_stop():
             return result
 
+        result.begin("查詢中 ...")
         y1, m1, d1 = _fmt_date(date_from)
         y2, m2, d2 = _fmt_date(date_to)
         self._open_page(SALES_URL, "btnSearch")
@@ -54,13 +55,16 @@ class SalesCrawler(TigerCrawler):
 
         total = self._grid_total(which=0)
         if total <= 0:
-            self.log("　當日查無資料")
+            self.log("　當日查無資料" if same_day else "　這段期間查無資料")
+            result.begin("")
             return result
+        result.finish_step()
         self.log(f"　找到 {total} 筆，匯出中 ...")
 
+        result.begin(f"找到 {total} 筆，匯出中 ...")
         path = self._export("btnExport")
         if path is None:
-            self.log(f"　✗ 按了匯出但沒有產生檔案")
+            self.log("　✗ 按了匯出但沒有產生檔案")
             self.capture("銷售詳情報表匯出沒產生檔案")
             result.failed.append("匯出失敗")
             return result
@@ -80,5 +84,7 @@ class SalesCrawler(TigerCrawler):
                 out_path = path
         result.found = total
         result.downloaded = 1
+        result.finish_step()
+        result.begin("")
         self.log(f"完成，已產出 {out_path.name}")
         return result

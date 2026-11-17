@@ -10,11 +10,11 @@
 
 import json
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from .base import SourceError
+from .base import BlockedError, SourceError, check_blocked
 
 URL = "https://www.evaskyshop.com/skyshop/tc/Brands"
 DELAY_SEC = 0.3
@@ -37,6 +37,13 @@ def get_json(api_url: str, referer: str, rep=None) -> dict:
     try:
         with urlopen(req, timeout=TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except HTTPError as e:
+        # 被擋（403 那類）要跟「連線失敗」分開講：照舊回空 dict 的話，品牌清單
+        # 會解析失敗、被報成「API 回應格式不符預期，可能已改版」，方向完全錯。
+        check_blocked("長榮", e.code, "eva")
+        if rep:
+            rep.log(f"　　! {api_url} 連線失敗：{e}")
+        return {}
     except URLError as e:
         if rep:
             rep.log(f"　　! {api_url} 連線失敗：{e}")
@@ -133,6 +140,12 @@ def crawl(rep) -> list[dict]:
                        else fetch_products_from_brand)
             fronts = fetcher(origin, lang, brand["品牌ID"], brand["URL"], rep)
             rows = parse_products(fronts, origin, lang, brand["品牌名稱"], category)
+        except BlockedError as e:
+            if not all_rows:
+                raise
+            # 抓到一半才被擋：已經到手的照樣交出去，剩下的品牌不再打
+            rep.log(f"　　被擋下（HTTP {e.status}），其餘品牌不再嘗試")
+            break
         except Exception as e:
             failed += 1
             rep.log(f"　　! {brand['品牌名稱']} 失敗：{type(e).__name__}: {e}")

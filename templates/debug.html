@@ -3,7 +3,7 @@
 {% block body %}
 <div class="card">
   <h1>出錯現場</h1>
-  <p class="sub">這是雲端那顆 headless 瀏覽器當時實際看到的畫面與頁面資訊。</p>
+  <p class="sub">這是背景那顆 headless 瀏覽器當時實際看到的畫面與頁面資訊。</p>
 
   {% if not captures %}
     <p>目前沒有記錄到任何出錯現場。</p>
@@ -18,19 +18,16 @@
       {% endif %}
 
       <table class="kv">
-        <tr><th>網址</th><td>{{ c.url }}</td></tr>
-        <tr><th>標題</th><td>{{ c.title }}</td></tr>
-        <tr><th>可視區大小</th><td>{{ c.viewport }}</td></tr>
+        <tr><th>網址</th><td>{{ c.url or '—' }}</td></tr>
+        <tr><th>標題</th><td>{{ c.title or '—' }}</td></tr>
         <tr>
-          <th>出庫日期欄位</th>
-          <td class="{{ 'bad' if c.date_field == 0 else 'good' }}">
-            {{ c.date_field }} 個{% if c.date_field == 0 %}　← 找不到就是這裡出問題{% endif %}
+          <th>表格筆數</th>
+          <td>
+            {% if c.grid_total is none or c.grid_total is not defined %}—
+            {% elif c.grid_total < 0 %}頁面上沒有資料表格（或還沒載入好）
+            {% else %}{{ c.grid_total }} 筆{% endif %}
           </td>
         </tr>
-        <tr><th>表格列數</th><td>{{ c.table_rows }}</td></tr>
-        <tr><th>對話框</th><td>{{ c.dialogs }} 個</td></tr>
-        <tr><th>載入遮罩</th><td>{{ c.loading_masks }} 個</td></tr>
-        <tr><th>分頁數</th><td>{{ c.windows }}</td></tr>
       </table>
 
       <h3>頁面上所有可見按鈕的文字</h3>
@@ -40,44 +37,9 @@
         <p class="err">一個可見按鈕都沒有</p>
       {% endif %}
 
-      {% if c.fields %}
-        <h3>表單欄位（寫選擇器要看的就是這個）</h3>
-        <table class="kv">
-          <tr><th>標題</th><th>目前顯示</th><th>日曆</th></tr>
-          {% for f in c.fields %}
-            <tr>
-              <td>{{ f.label or '(無標題)' }}</td>
-              <td>{{ f.value or '(空)' }}</td>
-              <td class="{{ 'good' if f.calendar else '' }}">{{ '有' if f.calendar else '—' }}</td>
-            </tr>
-          {% endfor %}
-        </table>
-      {% endif %}
-
-      {% if c.inputs %}
-        <h3>input 元素（placeholder 會透露日期格式）</h3>
-        <table class="kv">
-          <tr><th>type</th><th>placeholder</th><th>value</th></tr>
-          {% for i in c.inputs %}
-            <tr><td>{{ i.type }}</td><td>{{ i.placeholder or '—' }}</td><td>{{ i.value or '—' }}</td></tr>
-          {% endfor %}
-        </table>
-      {% endif %}
-
-      {% if c.date_popup %}
-        <h3>日曆彈窗</h3>
-        <table class="kv">
-          <tr><th>是否區間模式</th>
-              <td class="{{ 'good' if c.date_popup.range_mode else 'bad' }}">
-                {{ '是（一個欄位選一段）' if c.date_popup.range_mode else '否（單日）' }}</td></tr>
-          <tr><th>class</th><td>{{ c.date_popup.class }}</td></tr>
-          <tr><th>內容</th><td>{{ c.date_popup.text }}</td></tr>
-        </table>
-      {% endif %}
-
       <h3>畫面截圖</h3>
       {% if c.screenshot %}
-        <a href="data:image/png;base64,{{ c.screenshot }}" target="_blank">
+        <a href="data:image/png;base64,{{ c.screenshot }}" target="_blank" rel="noopener">
           <img src="data:image/png;base64,{{ c.screenshot }}" alt="{{ c.label }}">
         </a>
         <p class="hint">點圖可開新分頁看原尺寸</p>
@@ -86,7 +48,7 @@
       {% endif %}
 
       <h3>頁面文字（前 2000 字）</h3>
-      <pre>{{ c.body_text }}</pre>
+      <pre>{{ c.body_text or '（沒有讀到文字）' }}</pre>
     </div>
   {% endfor %}
 
@@ -104,8 +66,6 @@
   .kv th, .kv td { padding: 5px 8px; border: 1px solid var(--line); text-align: left; }
   .kv th { width: 32%; background: #f7f9fb; font-weight: 600; }
   .kv td { word-break: break-all; }
-  .good { color: #067647; }
-  .bad { color: var(--danger); font-weight: 700; }
   .err { color: var(--danger); font-size: 13px; }
   .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
   .btns { margin: 0; padding-left: 18px; font-size: 13px; }

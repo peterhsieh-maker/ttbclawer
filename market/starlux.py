@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urljoin, urlparse, urlunparse, parse_qsl
 import requests
 from bs4 import BeautifulSoup
 
-from .base import SourceError
+from .base import BLOCK_STATUSES, BlockedError, SourceError, check_blocked, http_status
 
 BASE = "https://beshopping.jx-starlux.com"
 LIST_URL = f"{BASE}/Brand/List"
@@ -68,6 +68,8 @@ def with_full_list_params(url: str) -> str:
 def get_brand_links(session) -> list[tuple[str, str]]:
     """回傳 [(brand_id, brand_url), ...]，從品牌列表頁的卡片區塊抓取。"""
     resp = session.get(LIST_URL, timeout=TIMEOUT)
+    # 被擋要講「被擋」，不要讓它變成一句 HTTPError: 403 Client Error
+    check_blocked("星宇", resp.status_code, "starlux")
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -183,6 +185,13 @@ def crawl(rep) -> list[dict]:
             try:
                 name, products, total = fetch_brand_page(session, url)
             except Exception as e:
+                status = http_status(e)
+                if status in BLOCK_STATUSES:
+                    if not all_rows:
+                        raise BlockedError("星宇", status, "starlux") from e
+                    # 抓到一半才被擋：已經到手的照樣交出去，剩下的品牌不再打
+                    rep.log(f"　　被擋下（HTTP {status}），其餘品牌不再嘗試")
+                    break
                 rep.log(f"　　! {brand_id} 失敗：{type(e).__name__}: {e}")
                 products, total, name = [], None, ""
             if total is not None and len(products) < total:

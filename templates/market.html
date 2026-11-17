@@ -105,13 +105,6 @@
   .notice.bad { border-color: #fecdca; background: var(--danger-bg); color: var(--danger); }
   .notice.good { border-color: #a6e0bd; background: #ecfdf3; color: #05603a; }
 
-  .log {
-    margin: 0; max-height: 300px; overflow-y: auto; padding: 14px;
-    background: #0f1b26; color: #d6e2ee; border-radius: 6px;
-    font: 13px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
-    white-space: pre-wrap; word-break: break-all;
-  }
-
   .downloads { margin-top: 18px; }
   .downloads[hidden] { display: none; }
   .downloads a {
@@ -163,11 +156,7 @@
   const runBtns = Array.from(document.querySelectorAll('button.run'));
 
   let jid = {{ active_jid | tojson }};
-  let timer = null;
-
-  function stopPolling() {
-    if (timer) { clearInterval(timer); timer = null; }
-  }
+  let stopPolling = function () {};
 
   function setBusy(busy) {
     runBtns.forEach(b => { b.disabled = busy; });
@@ -254,16 +243,7 @@
 
   function render(d) {
     d.sources.forEach(renderSource);
-
-    if (d.logs && d.logs.length) {
-      // 只有內容變了才重寫，否則使用者往上捲的位置會一直被拉回去
-      const text = d.logs.join('\n');
-      if (logEl.textContent !== text) {
-        const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
-        logEl.textContent = text;
-        if (atBottom) logEl.scrollTop = logEl.scrollHeight;
-      }
-    }
+    renderLog(logEl, d.logs);
 
     if (d.state === 'running') return;
 
@@ -284,26 +264,22 @@
   }
 
   async function poll() {
-    try {
-      const res = await fetch(STATUS_URL.replace('__JID__', jid), { cache: 'no-store' });
-      if (res.status === 410) {
-        stopPolling();
-        setBusy(false);
-        note('這份爬取已經過期，請重新開始。', 'bad');
-        return;
-      }
-      if (!res.ok) return;
-      render(await res.json());
-    } catch (e) {
-      // 網路暫時斷掉不必吵使用者，下一輪會自己補上
+    const res = await fetch(STATUS_URL.replace('__JID__', jid), { cache: 'no-store' });
+    if (res.status === 410) {
+      stopPolling();
+      setBusy(false);
+      note('這份爬取已經過期，請重新開始。', 'bad');
+      return;
     }
+    if (!res.ok) return;
+    render(await res.json());
   }
 
   function attach() {
     panel.hidden = false;
     setBusy(true);
-    poll();
-    timer = setInterval(poll, 2000);
+    stopPolling();   // 上一輪若還在問，先停掉，免得兩份輪詢同時跑
+    stopPolling = startPolling(poll, 2000);
   }
 
   async function start(keys) {

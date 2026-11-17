@@ -1,25 +1,37 @@
-"""裝載表下載系統 —— Web 版入口。
+"""虎航報表下載系統 —— Web 版入口。
 
-流程（每一步都是一個 HTTP request，中間那顆 Chrome 由 SessionManager 保管）：
+同一個 Flask app 上有三塊互不相干的功能：
 
-    /            填自己的帳號、密碼、要抓的出庫日期
-    /mfa         系統已幫你送出帳密，把信箱收到的驗證碼填進來
-    /progress    背景執行緒在跑下載，前端每 2 秒輪詢一次進度
-    /download    打包好的 zip
+    虎航 ISMS 報表     /  /login  /wait  /captcha  /progress  /download  /again
+    採購物流部的工具    /purchasing ...
+    同業比價爬蟲       /market ...
+
+虎航報表的流程（每一步都是一個 HTTP request，中間那顆 Chrome 由 SessionManager 保管）：
+
+    /            填自己的帳號、密碼、要抓的報表與日期
+    /wait        背景開瀏覽器、填帳密、擷取圖形驗證碼
+    /captcha     把虎航登入頁的圖形驗證碼顯示出來，由使用者輸入
+    /progress    背景查詢並匯出，前端每秒輪詢一次進度，完成後自動下載
+    /again       沿用這次登入再抓一份，不必重打驗證碼
 
 關於帳號密碼：只在 /login 這個 request 裡當區域變數傳給 Selenium，不寫檔、
-不進 log、不存進 session 物件。使用者關掉分頁或閒置逾時，整顆瀏覽器連同
+不進 log、不存進 session 物件。使用者按「結束」或閒置逾時，整顆瀏覽器連同
 登入狀態一起銷毀。
 """
 
+import atexit
 import io
 import json
+import logging
 import os
 import re
 import shutil
+import socket
+import sys
 import threading
 import time
 from datetime import date, datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import requests
@@ -40,28 +52,61 @@ from flask import (
     session,
     url_for,
 )
+from werkzeug.exceptions import HTTPException
 
+import buildinfo
 from compare import com_tool, kz_tool, tiger_tool
 from market import ANALYSIS_PROMPT, SOURCES, WEB_KEYS
 from market import diag as market_diag
 from market.jobs import MarketJobManager
 from scraper import browser
-from scraper.crawler import LOGIN_URL, CaptchaRejected, LoginError
+from scraper.crawler import LOGIN_URL, CaptchaRejected, LoginError, SessionExpired
 from scraper.sales import default_range as sales_default_range
-from scraper.session_manager import SessionManager, State
+from scraper.session_manager import SessionClosed, SessionManager, State
+
+ROOT = Path(__file__).resolve().parent
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+log = logging.getLogger("app")
+
+
+def _configure_logging() -> None:
+    """沒有人設過 logging 的話，把 INFO 以上印到 stderr（容器平台會收走）。
+
+    本機用 pythonw 跑時沒有 stderr，那種情況由 main() 另外掛檔案 log。
+    """
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    root.setLevel(logging.INFO)
+    if sys.stderr is not None:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(LOG_FORMAT))
+        root.addHandler(handler)
+
+
+_configure_logging()
+# 啟動當下的程式版本，從 /healthz 報出去。改完程式忘了重啟的話，跑著的版本
+# 跟資料夾裡的對不上，service.py status 一眼就看得出來。
+APP_VERSION = buildinfo.version()
+STARTED_AT = datetime.now().isoformat(timespec="seconds")
 
 app = Flask(__name__)
 
 # 採購物流部那頁一次最多收五個 Excel。報表通常只有幾百 KB 到一兩 MB，給到
 # 32 MB 已經很寬鬆，但還是要設上限：不設的話 Flask 會把任意大小的 body 全讀進記憶體。
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+# cookie 只在同站請求帶上。別的網站上的表單對這裡送 POST 時不會帶到登入中的
+# session，也就沒辦法替使用者按下「結束」或「再抓一份」。
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+
 
 def _secret_key() -> bytes:
     """SECRET_KEY 沒設固定值時，第一次啟動生一把、存檔後沿用。
 
     每次啟動都換新 key 的話，所有人的 cookie 立刻失效 —— 正在跑的任務會
-    整批斷線找不回來。存在 PROFILE_ROOT 裡：那個位置掛了 Volume 的話
-    （README 建議的部署方式），連重新部署都不會把使用者踢出去。
+    整批斷線找不回來。存在 PROFILE_ROOT 裡：那個位置掛了 Volume 的話，
+    連重新部署都不會把使用者踢出去。
     """
     env = os.environ.get("SECRET_KEY")
     if env:
@@ -88,8 +133,12 @@ manager = SessionManager(
     max_sessions=int(os.environ.get("MAX_SESSIONS", "3")),
     idle_timeout=int(os.environ.get("IDLE_TIMEOUT", "900")),
 )
+# 程式正常結束時把瀏覽器都關掉、暫存檔刪掉。被強制結束的話這裡不會跑，
+# 那種情況由下次啟動時的 browser.sweep_stale_runs() 收拾。
+atexit.register(manager.shutdown)
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+JOB_LABELS = {"loading": "裝載表", "sales": "銷售詳情報表"}
 
 # 虎航 ISMS 擋境外雲端 IP，部署在雲端（Zeabur）連不到虎航。這個變數設了就代表
 # 「這一台是連不到虎航的雲端門面」：首頁會把虎航報表功能導到這個對外網址（通常是
@@ -125,21 +174,66 @@ def valid_date(s: str) -> str | None:
     return s
 
 
+def _parse_job(form) -> tuple[str, str, str, str]:
+    """表單 → (報表種類, 顯示用的日期, 起, 迄)。格式不對丟 ValueError，訊息給使用者看。
+
+    登入頁與「再抓一份」頁送來的是同一組欄位，檢查也是同一套。
+    """
+    job_type = form.get("job_type") or "loading"
+    if job_type not in JOB_LABELS:
+        job_type = "loading"
+
+    if job_type == "sales":
+        # 銷售詳情報表：起訖區間（預設當月一號~今天，跟舊系統一致）
+        date_from = valid_date(form.get("date_from", ""))
+        date_to = valid_date(form.get("date_to", ""))
+        if date_from is None or date_to is None:
+            raise ValueError("日期格式不正確，請用 YYYY-MM-DD")
+        if date_from > date_to:
+            raise ValueError("起始日期不能晚於結束日期")
+        label = date_from if date_from == date_to else f"{date_from} ~ {date_to}"
+        return job_type, label, date_from, date_to
+
+    # 裝載表：單日
+    target = valid_date(form.get("target_date", ""))
+    if target is None:
+        raise ValueError("日期格式不正確，請用 YYYY-MM-DD")
+    return job_type, target, target, target
+
+
+def _date_defaults() -> dict:
+    today = date.today()
+    month_start, month_end = sales_default_range(today)
+    return {"today": today.isoformat(), "month_start": month_start, "month_end": month_end}
+
+
+@app.after_request
+def _response_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    # 進度頁用同源的隱藏 iframe 觸發下載，所以是 SAMEORIGIN 而不是 DENY
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    # 頁面內容都跟當下的工作狀態綁在一起（驗證碼圖、進度），不該被瀏覽器留著
+    if resp.mimetype in ("text/html", "application/json"):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
 # ---------- 頁面 ----------
 
 
 @app.route("/")
 def index():
-    drop_session()  # 回首頁就當作重新開始，順手把上一輪的瀏覽器收掉
-    today = date.today()
-    month_start, month_end = sales_default_range(today)
-    return render_template(
-        "index.html",
-        today=today.isoformat(),
-        month_start=month_start,
-        month_end=month_end,
-        external_ism_url=ISM_EXTERNAL_URL,
-    )
+    sess = current_session()
+    if sess is not None:
+        # 登入還有效的話別把瀏覽器關掉 —— 那等於逼使用者再打一次驗證碼。
+        # 直接帶去「再抓一份」；真的要重來，那一頁有「結束並回首頁」。
+        if sess.state is State.RUNNING:
+            return redirect(url_for("progress"))
+        if sess.state in (State.DONE, State.ERROR) and sess.can_run_again():
+            return redirect(url_for("again"))
+        drop_session()  # 還沒登入成功的（或已經失效的）就當作重新開始
+    return render_template("index.html", external_ism_url=ISM_EXTERNAL_URL, **_date_defaults())
 
 
 @app.route("/login", methods=["POST"])
@@ -152,49 +246,34 @@ def login():
 
     username = (request.form.get("username") or "").strip()
     password = request.form.get("password") or ""
-    job_type = request.form.get("job_type") or "loading"
-    if job_type not in ("loading", "sales"):
-        job_type = "loading"
-
     if not username or not password:
         flash("請填寫帳號與密碼")
         return redirect(url_for("index"))
-
-    if job_type == "sales":
-        # 銷售詳情報表：起訖區間（預設當月一號~今天，跟舊系統一致）
-        date_from = valid_date(request.form.get("date_from", ""))
-        date_to = valid_date(request.form.get("date_to", ""))
-        if date_from is None or date_to is None:
-            flash("日期格式不正確，請用 YYYY-MM-DD")
-            return redirect(url_for("index"))
-        if date_from > date_to:
-            flash("起始日期不能晚於結束日期")
-            return redirect(url_for("index"))
-        target_date = f"{date_from} ~ {date_to}" if date_from != date_to else date_from
-    else:
-        # 裝載表：單日
-        target_date = valid_date(request.form.get("target_date", ""))
-        if target_date is None:
-            flash("日期格式不正確，請用 YYYY-MM-DD")
-            return redirect(url_for("index"))
-        date_from = date_to = target_date
-
-    drop_session()
     try:
-        sess = manager.create(username, job_type)
-    except RuntimeError as e:
+        job_type, target_date, date_from, date_to = _parse_job(request.form)
+    except ValueError as e:
         flash(str(e))
         return redirect(url_for("index"))
 
+    drop_session()
+    try:
+        sess = manager.create(job_type)
+    except RuntimeError as e:
+        flash(str(e))
+        return redirect(url_for("index"))
+    except Exception:
+        log.exception("建立 session 失敗")
+        flash("系統暫時無法開始新的工作，請稍後再試")
+        return redirect(url_for("index"))
+
     session["sid"] = sess.sid
-    sess.job_type = job_type
     sess.target_date = target_date
     sess.date_from, sess.date_to = date_from, date_to
     sess.state = State.LOGGING_IN
 
-    # 登入要開瀏覽器、連 ISM、送出帳密，二三十秒跑不完。這段一定要在背景做：
-    # 讓 HTTP request 開著等，會撞上反向代理的逾時被切線，使用者看到的就是
-    # 永遠轉不完的圈 —— 後端其實還在跑，只是答案回不去了。
+    # 開瀏覽器、連 ISMS、填帳密，十幾秒跑不完。這段一定要在背景做：讓 HTTP
+    # request 開著等，會撞上反向代理的逾時被切線，使用者看到的就是永遠轉不完
+    # 的圈 —— 後端其實還在跑，只是答案回不去了。
     threading.Thread(
         target=_do_login, args=(sess, username, password), daemon=True
     ).start()
@@ -202,27 +281,36 @@ def login():
 
 
 def _do_login(sess, username: str, password: str) -> None:
-    """背景執行：連上虎航、填好帳密、擷取驗證碼圖，然後停下來等使用者輸入。
+    """背景執行：開瀏覽器、連上虎航、填好帳密、擷取驗證碼圖，然後停下來等使用者輸入。
 
     帳密只以參數形式存在於這個執行緒的 frame，不會寫到 session 物件上。
     """
     try:
-        sess.log("正在開啟瀏覽器並連線到虎航 ISMS ...")
-        # profile 的 cookie 若還有效會直接進首頁，那就不必再登入。
-        if not sess.crawler.open_login_page():
-            sess.log("登入狀態仍有效，不需要重新登入")
-            start_job(sess)
-            return
-        sess.crawler.fill_credentials(username, password)
-        sess.captcha_img = sess.crawler.captcha_image()
-        sess.log("已填好帳號密碼，請看畫面上的圖形驗證碼並輸入")
-        sess.state = State.NEED_CAPTCHA
+        with sess.driver_lock:
+            sess.log("正在開啟瀏覽器 ...")
+            manager.start_browser(sess)
+            sess.log("正在連線到虎航 ISMS ...")
+            if not sess.crawler.open_login_page():
+                # 直接進了首頁（瀏覽器身上已經有有效的登入）。全新的 profile 理論上
+                # 不會走到這裡，但萬一走到了，照樣能繼續而不是卡住。
+                sess.logged_in = True
+                sess.log("登入狀態仍有效，不需要重新登入")
+                sess.state = State.RUNNING
+                _run_job(sess)
+                return
+            sess.crawler.fill_credentials(username, password)
+            sess.captcha_img = sess.crawler.captcha_image()
+            sess.log("已填好帳號密碼，請看畫面上的圖形驗證碼並輸入")
+            sess.state = State.NEED_CAPTCHA
+    except SessionClosed:
+        pass  # 使用者在瀏覽器開好之前就離開了，沒有人在等這個結果
     except LoginError as e:
-        sess.state = State.ERROR
-        sess.error = str(e)
+        sess.fail(str(e))
     except Exception as e:
-        sess.state = State.ERROR
-        sess.error = f"登入時發生非預期錯誤：{type(e).__name__}: {e}"
+        if sess.should_stop():
+            return  # 使用者中途離開，瀏覽器被收掉才出的錯，不算數
+        log.exception("登入流程出錯（session %s）", sess.sid[:8])
+        sess.fail(f"登入時發生非預期錯誤：{type(e).__name__}: {e}")
     finally:
         del password  # 不留在 frame 上，避免出現在 traceback 裡
 
@@ -241,19 +329,23 @@ def captcha():
         if notice:
             flash(notice)
         return render_template(
-            "captcha.html", target_date=sess.target_date, captcha_img=sess.captcha_img
+            "captcha.html", target_date=sess.target_date, captcha_img=sess.captcha_img,
+            job_label=JOB_LABELS[sess.job_type],
         )
 
     code = (request.form.get("code") or "").strip()
     if not code:
         flash("請填寫驗證碼")
         return render_template(
-            "captcha.html", target_date=sess.target_date, captcha_img=sess.captcha_img
+            "captcha.html", target_date=sess.target_date, captcha_img=sess.captcha_img,
+            job_label=JOB_LABELS[sess.job_type],
         )
 
-    # 送出驗證碼＋登入要等虎航反應，一樣丟背景，理由跟 /login 相同
-    sess.state = State.VERIFYING
-    threading.Thread(target=_do_captcha, args=(sess, code), daemon=True).start()
+    # 檢查狀態與切換狀態是同一個動作：連點兩下「送出」只有第一下會真的送，
+    # 不會有兩條執行緒同時操作同一顆瀏覽器。
+    if sess.transition({State.NEED_CAPTCHA}, State.VERIFYING):
+        # 送出驗證碼＋登入要等虎航反應，一樣丟背景，理由跟 /login 相同
+        threading.Thread(target=_do_captcha, args=(sess, code), daemon=True).start()
     return redirect(url_for("wait"))
 
 
@@ -264,38 +356,46 @@ def captcha_refresh():
     if sess is None:
         flash("連線已逾時，請重新開始")
         return redirect(url_for("index"))
-    if sess.state is State.NEED_CAPTCHA and sess.crawler is not None:
+    # 瀏覽器正被別的執行緒用著（例如剛好按了送出）就不換了，原圖照樣能用
+    if sess.state is State.NEED_CAPTCHA and sess.driver_lock.acquire(timeout=3):
         try:
-            sess.captcha_img = sess.crawler.refresh_captcha()
+            if sess.state is State.NEED_CAPTCHA and sess.crawler is not None:
+                sess.captcha_img = sess.crawler.refresh_captcha()
         except Exception:
-            pass  # 換不成就維持原圖，使用者還是可以按原來那張輸入
+            log.warning("換驗證碼失敗（session %s）", sess.sid[:8], exc_info=True)
+        finally:
+            sess.driver_lock.release()
     return redirect(url_for("captcha"))
 
 
 def _do_captcha(sess, code: str) -> None:
     """背景執行：送出圖形驗證碼並登入，通過就直接開始跑報表。"""
-    try:
-        sess.log("正在送出驗證碼並登入 ...")
-        sess.crawler.submit_captcha(code)
-    except CaptchaRejected:
-        sess.notice = "圖形驗證碼不正確，已換一張，請重新輸入"
+    with sess.driver_lock:
         try:
-            sess.captcha_img = sess.crawler.refresh_captcha()
-        except Exception:
-            pass
-        sess.state = State.NEED_CAPTCHA  # 退回驗證碼頁，同一個 session 可以重試
-        return
-    except LoginError as e:
-        sess.state = State.ERROR
-        sess.error = str(e)
-        return
-    except Exception as e:
-        sess.state = State.ERROR
-        sess.error = f"登入時發生非預期錯誤：{type(e).__name__}: {e}"
-        return
+            sess.log("正在送出驗證碼並登入 ...")
+            sess.crawler.submit_captcha(code)
+        except CaptchaRejected:
+            sess.notice = "圖形驗證碼不正確，已換一張，請重新輸入"
+            try:
+                sess.captcha_img = sess.crawler.refresh_captcha()
+            except Exception:
+                log.warning("換驗證碼失敗（session %s）", sess.sid[:8], exc_info=True)
+            sess.state = State.NEED_CAPTCHA  # 退回驗證碼頁，同一個 session 可以重試
+            return
+        except LoginError as e:
+            sess.fail(str(e))
+            return
+        except Exception as e:
+            if sess.should_stop():
+                return
+            log.exception("送出驗證碼時出錯（session %s）", sess.sid[:8])
+            sess.fail(f"登入時發生非預期錯誤：{type(e).__name__}: {e}")
+            return
 
-    sess.log("登入成功")
-    start_job(sess)
+        sess.logged_in = True
+        sess.log("登入成功")
+        sess.state = State.RUNNING
+        _run_job(sess)
 
 
 @app.route("/wait")
@@ -323,7 +423,9 @@ def progress():
         return redirect(url_for("wait"))
     if sess.state is State.NEED_CAPTCHA:
         return redirect(url_for("captcha"))
-    return render_template("progress.html", target_date=sess.target_date)
+    return render_template(
+        "progress.html", target_date=sess.target_date, job_label=JOB_LABELS[sess.job_type]
+    )
 
 
 @app.route("/api/status")
@@ -335,9 +437,7 @@ def api_status():
 
 
 def _archive_name(sess) -> str:
-    if sess.job_type == "sales":
-        return f"{sess.target_date}銷售詳情報表"
-    return f"{sess.target_date}裝載表"
+    return f"{sess.target_date}{JOB_LABELS[sess.job_type]}"
 
 
 def _result_files(sess) -> list[Path]:
@@ -406,6 +506,8 @@ def single_file(name: str):
     sess = current_session()
     if sess is None:
         abort(410)
+    if sess.crawler is None:
+        abort(404)
 
     target = (sess.crawler.download_dir / name).resolve()
     # 檔名是使用者可控的路徑片段，必須確認解析後仍落在下載夾內，
@@ -433,70 +535,59 @@ def again():
     if sess is None:
         flash("連線已逾時，請重新開始")
         return redirect(url_for("index"))
-    # 瀏覽器還在（登入狀態還在）才用得了這條路
-    if sess.driver is None or sess.crawler is None:
-        flash("登入狀態已結束，請重新登入")
-        return redirect(url_for("index"))
-    if sess.state in (State.LOGGING_IN, State.VERIFYING, State.RUNNING):
-        return redirect(url_for("progress"))
+    if sess.state in (State.LOGGING_IN, State.VERIFYING):
+        return redirect(url_for("wait"))
     if sess.state is State.NEED_CAPTCHA:
         return redirect(url_for("captcha"))
+    if sess.state is State.RUNNING:
+        return redirect(url_for("progress"))
+    # 瀏覽器還在、而且還是登入狀態才用得了這條路
+    if not sess.can_run_again():
+        drop_session()
+        flash("登入狀態已結束，請重新登入")
+        return redirect(url_for("index"))
 
     if request.method == "GET":
-        today = date.today()
-        month_start, month_end = sales_default_range(today)
-        return render_template(
-            "again.html",
-            today=today.isoformat(),
-            month_start=month_start,
-            month_end=month_end,
-            job_type=sess.job_type,
-        )
+        return render_template("again.html", job_type=sess.job_type, **_date_defaults())
 
-    job_type = request.form.get("job_type") or "loading"
-    if job_type not in ("loading", "sales"):
-        job_type = "loading"
-    if job_type == "sales":
-        date_from = valid_date(request.form.get("date_from", ""))
-        date_to = valid_date(request.form.get("date_to", ""))
-        if date_from is None or date_to is None:
-            flash("日期格式不正確，請用 YYYY-MM-DD")
-            return redirect(url_for("again"))
-        if date_from > date_to:
-            flash("起始日期不能晚於結束日期")
-            return redirect(url_for("again"))
-        target_date = f"{date_from} ~ {date_to}" if date_from != date_to else date_from
-    else:
-        target_date = valid_date(request.form.get("target_date", ""))
-        if target_date is None:
-            flash("日期格式不正確，請用 YYYY-MM-DD")
-            return redirect(url_for("again"))
-        date_from = date_to = target_date
+    try:
+        job_type, target_date, date_from, date_to = _parse_job(request.form)
+    except ValueError as e:
+        flash(str(e))
+        return redirect(url_for("again"))
 
-    manager.new_run(sess, job_type)
-    sess.target_date = target_date
-    sess.date_from, sess.date_to = date_from, date_to
-    start_job(sess)
+    # 連點兩下「開始」只有第一下會真的開跑（理由同 /captcha）
+    if sess.transition({State.DONE, State.ERROR}, State.RUNNING):
+        manager.new_run(sess, job_type)
+        sess.target_date = target_date
+        sess.date_from, sess.date_to = date_from, date_to
+        threading.Thread(target=_run_job, args=(sess,), daemon=True).start()
     return redirect(url_for("progress"))
 
 
 @app.route("/finish", methods=["POST"])
 def finish():
-    """使用者按「結束並關閉」：立刻收掉瀏覽器，不用等逾時。"""
+    """使用者按「結束並回首頁」：立刻收掉瀏覽器，不用等逾時。"""
     drop_session()
     return redirect(url_for("index"))
 
 
 @app.route("/healthz")
 def healthz():
-    return jsonify({"ok": True, "active_sessions": manager.count()})
+    return jsonify({
+        "ok": True,
+        "version": APP_VERSION,
+        "started": STARTED_AT,
+        "active_sessions": manager.count(),
+        "market_running": market_jobs.count_running(),
+    })
 
 
 @app.route("/netcheck")
 def netcheck():
-    """不透過 Chrome，直接用 HTTP 測容器能不能連到虎航，並回報出口 IP。
+    """不透過 Chrome，直接用 HTTP 測這台機器能不能連到虎航，並回報出口 IP。
 
-    用來分辨「Chrome 載不動」到底是 Chrome 的問題，還是容器根本連不到／被虎航擋
+    用來分辨「Chrome 載不動」到底是 Chrome 的問題，還是根本連不到／被虎航擋
     （雲端機房 IP 常被 WAF 擋，就像同業比價的新光三越那樣）。出口 IP 也是萬一要
     請虎航放行名單時要給對方的東西。
     """
@@ -541,10 +632,10 @@ _selftest_lock = threading.Lock()
 
 @app.route("/selftest")
 def selftest():
-    """在容器裡實地跑一次登入前的每一步，回報各花多久、卡在哪。
+    """實地跑一次登入前的每一步，回報各花多久、卡在哪。
 
     /login 沒有回應時，使用者只看得到一直轉圈，但成因可能是 Chrome 根本起不來、
-    也可能是容器連不到 ISM，處理方式完全不同。這頁把兩者分開。
+    也可能是這台機器連不到 ISMS，處理方式完全不同。這頁把兩者分開。
 
     只走到登入頁為止，不送出任何帳號密碼。
     """
@@ -553,7 +644,7 @@ def selftest():
 
     steps: list[dict] = []
     driver = None
-    profile = None
+    base = None
 
     def step(name, fn, report=True):
         """跑一步並記錄耗時。
@@ -578,13 +669,10 @@ def selftest():
 
     started = time.monotonic()
     try:
-        profile = step("建立暫存 profile", lambda: str(browser.create_profile_dir()))
-        profile = Path(profile)
-        dl = profile.parent / "selftest_dl"
-
+        base = step("建立暫存資料夾", lambda: browser.create_session_dir("selftest"), report=False)
         driver = step(
             "啟動 headless Chrome",
-            lambda: browser.create_driver(profile, dl),
+            lambda: browser.create_driver(base / "profile", base / "dl"),
             report=False,  # WebDriver 物件不可 JSON 序列化
         )
         step("Chrome 版本", lambda: driver.capabilities.get("browserVersion"))
@@ -610,12 +698,10 @@ def selftest():
     except Exception:
         ok = False
     finally:
-        if driver is not None:
-            # 自我檢測用的是一次性的暫存 profile，該刪。這裡明寫出來，是因為
-            # 「忘記帶 delete、吃到預設值」正是持久 profile 失效過的原因。
-            browser.quit_driver(driver, profile, delete=True)
-        elif profile is not None:
-            shutil.rmtree(profile, ignore_errors=True)
+        # 關瀏覽器要好幾秒，丟背景做，診斷結果先回去
+        threading.Thread(
+            target=browser.destroy_session_dir, args=(driver, base), daemon=True
+        ).start()
         _selftest_lock.release()
 
     return jsonify(
@@ -632,20 +718,21 @@ def selftest():
 # ---------- 背景任務 ----------
 
 
-def start_job(sess) -> None:
-    """登入完成後，開一條背景執行緒跑下載，HTTP request 立刻返回。"""
-    sess.state = State.RUNNING
-    threading.Thread(target=_run_job, args=(sess,), daemon=True).start()
-
-
 def _run_job(sess) -> None:
+    """跑一份報表（背景執行緒）。呼叫之前狀態已經切到 RUNNING。
+
+    跑完「不」關瀏覽器 —— 那顆已登入的 Chrome 要留著讓下一份報表沿用（/again），
+    不必重打驗證碼。瀏覽器會在使用者按「結束」或閒置逾時（SessionManager 回收）
+    時才連同登入狀態一起銷毀。代價是記憶體會一直佔著（一顆約 300–500MB）。
+    """
     try:
-        if sess.job_type == "sales":
-            result = sess.crawler.run(
-                sess.date_from, sess.date_to, should_stop=sess.should_stop
-            )
-        else:
-            result = sess.crawler.run(sess.target_date, should_stop=sess.should_stop)
+        with sess.driver_lock:
+            if sess.job_type == "sales":
+                result = sess.crawler.run(
+                    sess.date_from, sess.date_to, should_stop=sess.should_stop
+                )
+            else:
+                result = sess.crawler.run(sess.target_date, should_stop=sess.should_stop)
         sess.result = result
 
         if sess.should_stop():
@@ -666,14 +753,21 @@ def _run_job(sess) -> None:
             sess.log(f"{sess.target_date} 沒有找到任何資料")
 
         sess.state = State.DONE
+    except SessionExpired as e:
+        # 虎航那邊的登入過期了，這顆瀏覽器不能再沿用，「再抓一份」也要跟著收起來
+        sess.logged_in = False
+        sess.log(f"執行中斷：{e}")
+        sess.fail(str(e))
+    except LoginError as e:
+        # 爬蟲自己判斷出來、已經寫成人話的錯誤（報表頁載入逾時、查詢條件沒出現）
+        sess.log(f"執行中斷：{e}")
+        sess.fail(str(e))
     except Exception as e:
-        sess.state = State.ERROR
-        sess.error = f"{type(e).__name__}: {e}"
-        sess.log(f"執行中斷：{sess.error}")
-    # 跑完「不」關瀏覽器 —— 使用者選了「一次登入、連續抽多份」，那顆已登入的
-    # Chrome 要留著讓下一份報表沿用（/again），不必重打驗證碼。瀏覽器會在使用者
-    # 按「結束」或閒置逾時（SessionManager 回收）時才連同登入狀態一起銷毀。
-    # 代價是記憶體會一直佔著（一顆約 300-500MB），這是這個選項本來的取捨。
+        if sess.should_stop():
+            return  # 使用者中途離開，瀏覽器被收掉才出的錯，不算數
+        log.exception("報表任務出錯（session %s）", sess.sid[:8])
+        sess.log(f"執行中斷：{type(e).__name__}: {e}")
+        sess.fail(f"{type(e).__name__}: {e}")
 
 
 # ---------- 採購物流部 ----------
@@ -696,9 +790,15 @@ TIGER_FIELDS = (
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
+def _wants_json() -> bool:
+    """這個 request 是前端的 fetch（要 JSON）還是一般的頁面瀏覽。"""
+    accept = request.accept_mimetypes
+    return bool(accept.accept_json and not accept.accept_html)
+
+
 def _com_error(message: str, status: int = 400):
     """比對失敗。前端是 fetch，回 JSON；沒有 JS 時退回 flash + 導回原頁。"""
-    if request.accept_mimetypes.accept_json and not request.accept_mimetypes.accept_html:
+    if _wants_json():
         return jsonify({"error": message}), status
     flash(message)
     return redirect(url_for("purchasing"))
@@ -717,7 +817,7 @@ def _run_tool(tool, args, input_error, output_name: str, what: str):
     except Exception as e:
         # 欄位齊全但內容不對（例如庫存數量欄混進文字）會走到這裡。堆疊留在
         # 伺服器 log，使用者只會看到型別和訊息 —— 足夠回報，又不外洩路徑。
-        app.logger.exception("%s 失敗", what)
+        log.exception("%s 失敗", what)
         return _com_error(f"計算時發生非預期錯誤：{type(e).__name__}: {e}")
 
     resp = send_file(
@@ -888,7 +988,7 @@ def market_selftest():
     except Exception as e:
         # 這頁是別的東西壞掉時最後的觀測手段，它自己絕不能變成 500 ——
         # 那樣就從「看得到現場」退回「什麼都不知道」。
-        app.logger.exception("同業比價連線診斷失敗")
+        log.exception("同業比價連線診斷失敗")
         report = {"verdict": f"診斷本身出錯：{type(e).__name__}: {e}"}
     finally:
         _market_diag_lock.release()
@@ -916,11 +1016,118 @@ def market_zip(jid: str):
     )
 
 
+# ---------- 錯誤頁 ----------
+
+ERROR_MESSAGES = {
+    404: "找不到這個頁面或檔案。",
+    405: "這個網址不能這樣用，請從首頁重新開始。",
+    410: "這份檔案已經過期被回收了，請重新抓一次。",
+    500: "系統發生錯誤，請稍後再試；持續發生的話請通知管理者。",
+}
+
+
 @app.errorhandler(413)
 def too_large(e):
     return _com_error("檔案太大（單次上傳上限 32 MB），請確認選到的是報表檔", 413)
 
 
+@app.errorhandler(HTTPException)
+def http_error(e):
+    """404／410／500 之類：給一頁看得懂的中文說明，而不是瀏覽器預設的英文錯誤頁。"""
+    code = e.code or 500
+    message = ERROR_MESSAGES.get(code, f"發生錯誤（{code}）。")
+    if _wants_json():
+        return jsonify({"error": message}), code
+    return render_template("error.html", code=code, message=message), code
+
+
+# ---------- 啟動 ----------
+
+
+def _add_file_log() -> None:
+    """把 log 寫進 logs/app.log（會自動輪替）。
+
+    本機是用 pythonw 在背景跑的，沒有視窗、stderr 也不存在 —— 不寫檔的話，
+    出了事完全沒有紀錄可以查。
+    """
+    log_dir = Path(os.environ.get("LOG_DIR") or (ROOT / "logs"))
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            log_dir / "app.log", maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+    except OSError:
+        return  # 寫不了檔就算了，不能因為 log 讓網站起不來
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+
+
+def _listen_socket(host: str, port: int) -> socket.socket:
+    """綁好要聽的埠，並保證同一個埠上只會有這一份服務。
+
+    Windows 的 SO_REUSEADDR 允許兩個 process 同時聽同一個埠，連線會隨機落到
+    其中一個 —— 而 session 存在各自的記憶體裡，表現出來就是「剛登入、下一步
+    卻說連線已逾時」。2026-11 實際發生過（不小心啟動了兩次）。用
+    SO_EXCLUSIVEADDRUSE 綁，第二份啟動時會直接失敗，而不是悄悄並存。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def main() -> int:
+    """本機／公司電腦上的啟動點（python app.py）。容器裡走 gunicorn，不經過這裡。"""
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "8080"))
+    _add_file_log()
+
+    try:
+        sock = _listen_socket(host, port)
+    except OSError as e:
+        log.error("埠 %d 已經被占用，這一份不啟動（%s）。多半是服務已經在跑了。", port, e)
+        return 1
+
+    # 上一次若是被強制結束的，瀏覽器跟暫存檔會留在原地；開工前先收乾淨。
+    # 放背景做：要呼叫系統指令找殘留行程，不該拖住開始服務的時間。
+    threading.Thread(target=browser.sweep_stale_runs, daemon=True).start()
+
+    try:
+        from waitress import create_server
+    except ImportError:
+        # 沒裝 waitress 就退回 Flask 內建的開發用伺服器（單人測試夠用）。
+        # 它要自己綁埠，所以先把剛剛占住的放掉。
+        sock.close()
+        log.warning("沒有安裝 waitress，改用 Flask 內建伺服器（pip install waitress 可改善）")
+        app.run(host=host, port=port, threaded=True)
+        return 0
+
+    # 同時在線的請求大多是每秒一次的進度輪詢（很快），但比對工具與診斷頁會
+    # 佔住執行緒好幾秒，給寬一點才不會互相排隊。
+    server = create_server(
+        app,
+        sockets=[sock],
+        threads=int(os.environ.get("WEB_THREADS", "16")),
+        ident="ttb-web",
+    )
+    log.info("版本 %s 啟動，聽 %s:%d（pid %d）", APP_VERSION, host, port, os.getpid())
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        log.info("服務結束")
+    return 0
+
+
 if __name__ == "__main__":
-    # 本機測試用。正式部署走 gunicorn（見 Dockerfile 的 CMD）。
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), threaded=True)
+    sys.exit(main())

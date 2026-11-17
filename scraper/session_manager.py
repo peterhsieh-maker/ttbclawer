@@ -1,18 +1,18 @@
 """管理每個使用者的瀏覽器 session。
 
-一個使用者從填帳密到下載 zip 是好幾個 HTTP request，中間那顆 Chrome 必須
+一個使用者從填帳密到下載報表是好幾個 HTTP request，中間那顆 Chrome 必須
 一直活著（登入狀態在它身上），所以要有東西替 request 之間保管它 —— 就是這裡。
 
 三件事是這個模組存在的理由：
 
 1. 跨 request 保管 driver，並用狀態機擋住亂序操作（還沒登入就想下載之類）。
-2. 限制同時開幾顆 Chrome。每顆大約吃 300–500MB，不設上限會直接把容器打爆。
+2. 限制同時開幾顆 Chrome。每顆大約吃 300–500MB，不設上限會直接把機器打爆。
 3. 逾時清理。使用者關掉分頁就不會再回來了，沒人收屍的話 Chrome 會一直堆著。
 """
 
+import logging
+import os
 import secrets
-import shutil
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,8 +21,14 @@ from pathlib import Path
 from typing import Optional
 
 from . import browser
-from .crawler import LoadingCrawler, RunResult
+from .crawler import LoadingCrawler, RunResult, TigerCrawler
 from .sales import SalesCrawler
+
+log = logging.getLogger(__name__)
+
+# 名額滿了的時候，跑完超過這麼久沒動靜的 session 可以讓位給新來的人。
+# 太短會把「正在看剛下載的檔、等一下還要再抓一份」的人踢掉。
+EVICT_IDLE_SECONDS = int(os.environ.get("EVICT_IDLE_SECONDS", "120"))
 
 
 class State(str, Enum):
@@ -41,6 +47,14 @@ class State(str, Enum):
     ERROR = "error"                  # 出錯，訊息在 error 欄位
 
 
+class SessionClosed(RuntimeError):
+    """session 已經被收掉了（使用者按結束、回首頁重來、或逾時），背景工作該直接收手。"""
+
+
+def crawler_class(job_type: str) -> type[TigerCrawler]:
+    return SalesCrawler if job_type == "sales" else LoadingCrawler
+
+
 @dataclass
 class Session:
     sid: str
@@ -49,15 +63,14 @@ class Session:
     last_seen: float = field(default_factory=time.time)
 
     driver: object = None
+    base_dir: Optional[Path] = None      # 這個 session 的暫存根目錄，收掉時整個刪
     profile_dir: Optional[Path] = None
-    profile_key: Optional[str] = None   # 有值＝用的是該帳號的持久 profile
-    profile_reused: bool = False        # 這顆 profile 之前存過登入痕跡嗎
     work_dir: Optional[Path] = None
-    crawler: Optional[LoadingCrawler] = None
+    crawler: Optional[TigerCrawler] = None
 
     job_type: str = "loading"   # loading（裝載表）或 sales（銷售詳情報表）
-    target_date: str = ""       # 要抓的日期（兩種報表都用單日）
-    date_from: str = ""         # 銷售報表的起訖（目前起訖同一天）
+    target_date: str = ""       # 顯示用：單日，或「起 ~ 迄」
+    date_from: str = ""
     date_to: str = ""
     captcha_img: str = ""       # 驗證碼 canvas 擷下來的 PNG data URL，給前端顯示
     logs: list[str] = field(default_factory=list)
@@ -72,9 +85,16 @@ class Session:
     # 背景執行緒要傳話給使用者時用（例如「驗證碼不對」）。不能用 flash，
     # 那需要 request context，背景執行緒沒有。
     notice: str = ""
+    # 這顆瀏覽器目前是登入狀態嗎。「再抓一份」只有登入著才有意義 —— 帳密打錯
+    # 或虎航那邊的登入過期時，瀏覽器雖然還在，卻什麼都抓不了。
+    logged_in: bool = False
 
     _stop: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    # 同一顆瀏覽器一次只能有一條執行緒在操作（Selenium 的 driver 不是 thread-safe）。
+    # 登入、送驗證碼、跑報表各自在背景執行緒裡握著它；「換一張驗證碼」是在 request
+    # 裡同步做的，也要先拿到它。可重入：登入成功後同一條執行緒接著跑報表。
+    driver_lock: threading.RLock = field(default_factory=threading.RLock)
 
     def log(self, line: str) -> None:
         with self._lock:
@@ -83,35 +103,61 @@ class Session:
             if len(self.logs) > 500:
                 del self.logs[:-500]
 
+    def transition(self, allowed, new: State) -> bool:
+        """目前狀態在 allowed 裡才換成 new，檢查與切換是同一個動作。
+
+        連點兩下送出時，兩個 request 會同時通過「狀態對不對」的檢查、各開一條
+        背景執行緒去操作同一顆瀏覽器。把檢查跟切換綁在一起，就只有一個過得了。
+        """
+        with self._lock:
+            if self._stop or self.state not in allowed:
+                return False
+            self.state = new
+            return True
+
+    def fail(self, message: str) -> None:
+        """背景工作出錯：記下訊息、把狀態標成 ERROR。"""
+        self.error = message
+        self.state = State.ERROR
+
     def snapshot(self) -> dict:
         """給前端輪詢用的狀態快照。刻意不含 driver、帳密之類的東西。"""
+        crawler = self.crawler
         # 跑的過程中要讀 crawler 身上那個一直在變的 result，才有即時進度；
         # self.result 要等 run() 回來才會填，只能當跑完後的備援。
-        res = (self.crawler.result if self.crawler else None) or self.result
+        res = (crawler.result if crawler else None) or self.result
         # 數檔案是磁碟 I/O，別拿著鎖做 —— 爬蟲執行緒每寫一行 log 都要搶
         # 同一把鎖，拿著鎖掃資料夾會讓下載主流程跟著磁碟一起等。
         file_count = self._file_count()
+        has_zip = self.zip_path is not None and self.zip_path.exists()
         with self._lock:
             return {
                 "state": self.state.value,
+                "job_type": self.job_type,
                 "logs": list(self.logs),
                 "error": self.error,
                 "target_date": self.target_date,
                 "total": res.total if res else 0,
                 "done": res.done if res else 0,
+                "stage": res.stage if res else "",
                 "found": res.found if res else 0,
                 "downloaded": res.downloaded if res else 0,
                 "failed": list(res.failed) if res else [],
-                "has_zip": self.zip_path is not None and self.zip_path.exists(),
+                "has_zip": has_zip,
                 "downloaded_once": self.downloaded_once,
                 "file_count": file_count,
-                "captures": len(self.crawler.captures) if self.crawler else 0,
+                "captures": len(crawler.captures) if crawler else 0,
+                "can_again": self.can_run_again(),
             }
+
+    def can_run_again(self) -> bool:
+        """沿用這次登入再抓一份行不行。"""
+        return self.logged_in and self.driver is not None and not self._stop
 
     def _file_count(self) -> int:
         """已下載幾個檔案。
 
-        snapshot() 每兩秒被輪詢一次，這裡拋出例外會讓整個進度頁掛掉，
+        snapshot() 每秒被輪詢一次，這裡拋出例外會讓整個進度頁掛掉，
         所以任何意外都吞掉回 0 —— 少顯示一個數字，比讓使用者看到 500 好。
         """
         download_dir = getattr(self.crawler, "download_dir", None)
@@ -137,52 +183,87 @@ class SessionManager:
         self.idle_timeout = idle_timeout  # 幾秒沒動靜就回收
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
+        self._cleanups: set[threading.Thread] = set()
         self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
         self._reaper.start()
 
     # ---------- 建立與取得 ----------
 
-    def create(self, username: str, job_type: str = "loading") -> Session:
-        """開一個新 session 並啟動瀏覽器。超過同時上限會丟 RuntimeError。
+    def create(self, job_type: str = "loading") -> Session:
+        """占一個名額、備好暫存資料夾。超過同時上限會丟 RuntimeError。
 
-        瀏覽器用的是這個帳號專屬的持久 profile，這樣 ISM 的「記住這台裝置」
-        才留得住，同一個人短時間內再登入就不必重新輸入驗證碼。
+        這裡「不」開瀏覽器 —— 啟動 Chrome 要一兩秒（小機器上更久），放在 HTTP
+        request 裡做，使用者按下「開始」後畫面就會卡在那裡。瀏覽器由背景的登入
+        執行緒呼叫 start_browser() 來開。
         """
+        evicted = None
         with self._lock:
             if len(self._sessions) >= self.max_sessions:
-                raise RuntimeError(
-                    f"目前同時有 {len(self._sessions)} 個人在使用（上限 {self.max_sessions}），"
-                    "請稍後再試。"
-                )
+                evicted = self._pick_evictable()
+                if evicted is None:
+                    raise RuntimeError(
+                        f"目前同時有 {len(self._sessions)} 個人在使用（上限 {self.max_sessions}），"
+                        "請稍後再試。"
+                    )
+                del self._sessions[evicted.sid]
             sid = secrets.token_urlsafe(32)
-            session = Session(sid=sid)
+            session = Session(sid=sid, job_type=job_type)
             self._sessions[sid] = session  # 先占位，避免同時湧入時超額
+
+        if evicted is not None:
+            log.info("名額已滿，回收閒置中的 session %s 讓位", evicted.sid[:8])
+            self._dispose(evicted)
 
         try:
             # 每個 session 都用全新的暫存 profile（用完即刪）。新版虎航 ISMS 用的是
-            # session cookie、沒有「記住這台裝置」，所以舊站那套「每帳號持久 profile
-            # 以跳過驗證」在這裡完全沒有作用；共用同一個 profile 資料夾反而會在前一顆
-            # 瀏覽器還沒收乾淨時被鎖住，導致新 Chrome 啟動崩潰。各開各的就沒這問題。
-            session.profile_dir = browser.create_temp_profile_dir()
-            session.profile_key = None
-            session.profile_reused = False
-            session.work_dir = Path(tempfile.gettempdir()) / f"ism_work_{sid[:12]}"
-            download_dir = session.work_dir / "files"
-            download_dir.mkdir(parents=True, exist_ok=True)
-
-            session.job_type = job_type
-            session.driver = browser.create_driver(session.profile_dir, download_dir)
-            # 一開始就建對型別。SalesCrawler 繼承了登入流程，所以登入之後不必
-            # 換物件 —— 換掉的話 captures 也會跟著換，出錯現場就斷了。
-            cls = SalesCrawler if job_type == "sales" else LoadingCrawler
-            session.crawler = cls(session.driver, download_dir, session.log)
+            # session cookie、沒有「記住這台裝置」，共用 profile 沒有任何好處，
+            # 反而會在前一顆瀏覽器還沒收乾淨時鎖住資料夾、害新 Chrome 啟動崩潰。
+            session.base_dir = browser.create_session_dir(sid[:12])
+            session.profile_dir = session.base_dir / "profile"
+            session.work_dir = session.base_dir / "work"
+            (session.work_dir / "files").mkdir(parents=True, exist_ok=True)
         except Exception:
             self.destroy(sid)
             raise
 
+        log.info("session %s 建立（%s），目前 %d 個", sid[:8], job_type, self.count())
         return session
 
-    def new_run(self, sess: "Session", job_type: str) -> None:
+    def _pick_evictable(self) -> Optional[Session]:
+        """名額滿時找一個可以讓位的：已經跑完、而且閒置最久的那個。呼叫時要拿著鎖。
+
+        跑完的 session 會為了「再抓一份」留著瀏覽器直到逾時（預設 15 分鐘）。
+        三個人各抓完一份就關分頁，第四個人會被擋在門外十幾分鐘 —— 其實沒有
+        任何人在用。正在登入或正在跑的不會被選中。
+        """
+        now = time.time()
+        idle = [
+            s for s in self._sessions.values()
+            if s.state in (State.DONE, State.ERROR)
+            and now - s.last_seen >= EVICT_IDLE_SECONDS
+        ]
+        return min(idle, key=lambda s: s.last_seen) if idle else None
+
+    def start_browser(self, sess: Session) -> None:
+        """替這個 session 開瀏覽器並掛上對應的爬蟲。在背景執行緒裡呼叫。
+
+        開到一半 session 被收掉（使用者回首頁重來）的話，剛開好的瀏覽器沒有人會
+        再去關它，所以開完要再確認一次，不對就自己收掉並丟 SessionClosed。
+        """
+        download_dir = sess.work_dir / "files"
+        driver = browser.create_driver(sess.profile_dir, download_dir)
+        with sess._lock:
+            closed = sess._stop
+            if not closed:
+                sess.driver = driver
+                # 一開始就建對型別。SalesCrawler 繼承了登入流程，所以登入之後不必
+                # 換物件 —— 換掉的話 captures 也會跟著換，出錯現場就斷了。
+                sess.crawler = crawler_class(sess.job_type)(driver, download_dir, sess.log)
+        if closed:
+            browser.quit_driver(driver)
+            raise SessionClosed()
+
+    def new_run(self, sess: Session, job_type: str) -> None:
         """在同一個 session（同一顆已登入的瀏覽器）上開一份新報表。
 
         用在「一次登入、連續抽多份」：驗證碼過了之後瀏覽器留著，使用者可以接著
@@ -191,14 +272,15 @@ class SessionManager:
         """
         download_dir = sess.work_dir / f"files_{int(time.time() * 1000)}"
         download_dir.mkdir(parents=True, exist_ok=True)
-        cls = SalesCrawler if job_type == "sales" else LoadingCrawler
-        sess.crawler = cls(sess.driver, download_dir, sess.log)
-        sess.job_type = job_type
-        sess.result = None
-        sess.zip_path = None
-        sess.downloaded_once = False
-        sess.error = ""
+        crawler = crawler_class(job_type)(sess.driver, download_dir, sess.log)
         with sess._lock:
+            sess.crawler = crawler
+            sess.job_type = job_type
+            sess.result = None
+            sess.zip_path = None
+            sess.downloaded_once = False
+            sess.error = ""
+            sess.notice = ""
             sess.logs.clear()
 
     def get(self, sid: str | None) -> Optional[Session]:
@@ -211,27 +293,62 @@ class SessionManager:
             session.last_seen = time.time()
         return session
 
-    def destroy(self, sid: str) -> None:
-        """關瀏覽器、刪暫存檔、移出管理表。重複呼叫是安全的。"""
+    def destroy(self, sid: str, wait: bool = False) -> None:
+        """把 session 移出管理表，瀏覽器與暫存檔交給背景收掉。重複呼叫是安全的。
+
+        名額在這裡立刻釋放；關瀏覽器（Windows 上將近 3 秒）在背景做，呼叫的
+        request 不必等。wait=True 用在程式要結束時，等它真的收完。
+        """
         with self._lock:
             session = self._sessions.pop(sid, None)
         if session is None:
             return
+        log.info("session %s 結束，剩 %d 個", sid[:8], self.count())
+        thread = self._dispose(session)
+        if wait:
+            thread.join()
 
-        session._stop = True
-        # 持久 profile 不能刪 —— 那個資料夾就是「記住這台裝置」的憑據
-        keep = session.profile_key is not None
-        if session.driver is not None:
-            browser.quit_driver(session.driver, session.profile_dir, delete=not keep)
-        elif session.profile_dir is not None and not keep:
-            shutil.rmtree(session.profile_dir, ignore_errors=True)
-        browser.release_user_profile(session.profile_key)
-        if session.work_dir is not None:
-            shutil.rmtree(session.work_dir, ignore_errors=True)
+    def _dispose(self, session: Session) -> threading.Thread:
+        with session._lock:
+            session._stop = True
+            driver, session.driver = session.driver, None
+        thread = threading.Thread(
+            target=self._cleanup, args=(driver, session.base_dir), daemon=True
+        )
+        with self._lock:
+            self._cleanups.add(thread)
+        thread.start()
+        return thread
+
+    def _cleanup(self, driver, base_dir: Optional[Path]) -> None:
+        try:
+            browser.destroy_session_dir(driver, base_dir)
+        except Exception:
+            log.exception("收掉 session 的瀏覽器／暫存檔時出錯")
+        finally:
+            with self._lock:
+                self._cleanups.discard(threading.current_thread())
 
     def count(self) -> int:
         with self._lock:
             return len(self._sessions)
+
+    def shutdown(self, timeout: float = 20.0) -> None:
+        """程式要結束了：把所有瀏覽器關掉、暫存檔刪掉，並等它們收完。"""
+        with self._lock:
+            sids = list(self._sessions)
+        for sid in sids:
+            self.destroy(sid)
+        deadline = time.time() + timeout
+        while True:
+            with self._lock:
+                pending = list(self._cleanups)
+            if not pending:
+                return
+            for t in pending:
+                t.join(max(0.0, deadline - time.time()))
+            if time.time() >= deadline:
+                return
 
     # ---------- 逾時回收 ----------
 
@@ -241,7 +358,7 @@ class SessionManager:
             try:
                 self._reap_once()
             except Exception:
-                pass  # 收屍執行緒不能死
+                log.exception("回收逾時 session 時出錯")  # 收屍執行緒不能死
 
     def _reap_once(self) -> None:
         now = time.time()
@@ -252,4 +369,5 @@ class SessionManager:
                 if now - s.last_seen > self.idle_timeout
             ]
         for sid in stale:
+            log.info("session %s 閒置逾時", sid[:8])
             self.destroy(sid)

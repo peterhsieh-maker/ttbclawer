@@ -12,6 +12,7 @@
 """
 
 import io
+import logging
 import os
 import secrets
 import threading
@@ -20,7 +21,9 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import date
 
-from . import SOURCES, Reporter, archive_name, output_name, to_xlsx
+from . import SOURCES, Reporter, SourceError, archive_name, output_name, to_xlsx
+
+log = logging.getLogger(__name__)
 
 MAX_JOBS = int(os.environ.get("MARKET_MAX_JOBS", "1"))
 JOB_TTL = int(os.environ.get("MARKET_JOB_TTL", "1800"))     # 跑完後沒人理會就回收（秒）
@@ -179,10 +182,21 @@ class MarketJobManager:
     # ---------- 背景執行 ----------
 
     def _run(self, job: MarketJob) -> None:
-        for key in job.keys:
-            if job.should_stop():
-                break
-            self._run_one(job, key)
+        # 各站同時跑。四個站是四家不同的網站，彼此不相干 —— 一起跑不會讓任何
+        # 一家多收到一個請求（每一站自己的節奏、間隔都沒變），但總時間從
+        # 「四站加起來」變成「最慢的那一站」：實測四站依序約 10 分鐘，一起跑
+        # 約 5 分半（新光那 328 秒）。「同時只允許一份工作」的限制不變，那個
+        # 擋的是同一家網站被打兩份流量。
+        if len(job.keys) > 1:
+            job.log(f"{len(job.keys)} 個來源同時開始。")
+        threads = [
+            threading.Thread(target=self._run_one, args=(job, key), daemon=True)
+            for key in job.keys
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
         if job.should_stop():
             job.state = "stopped"
@@ -209,8 +223,15 @@ class MarketJobManager:
         state = job.sources[key]
         state.state = "running"
         started = time.monotonic()
+
+        def source_log(line: str) -> None:
+            # 各站同時跑，log 會交錯。「　　名品：1234 件」這種縮排的明細行單獨看
+            # 分不出是哪一站的，所以不是以站名開頭的行都補上站名。
+            text = line.strip()
+            job.log(text if text.startswith(src.label) else f"{src.label}｜{text}")
+
         try:
-            rep = Reporter(state, job.log, job.should_stop)
+            rep = Reporter(state, source_log, job.should_stop)
             rows = src.crawl(rep)
 
             if job.should_stop():
@@ -235,10 +256,16 @@ class MarketJobManager:
                 f"{src.label}：完成，{len(rows)} 筆 -> {state.filename}"
                 f"（{time.monotonic() - started:.0f} 秒）"
             )
+        except SourceError as e:
+            # 這種是寫給使用者看的訊息（被擋、版型改了），原樣講，不加型別名稱
+            state.state = "error"
+            state.error = str(e)
+            job.log(f"{src.label}：失敗 —— {state.error}")
         except Exception as e:
             state.state = "error"
             state.error = f"{type(e).__name__}: {e}"
             job.log(f"{src.label}：失敗 —— {state.error}")
+            log.exception("同業比價 %s 爬取失敗", key)
 
     # ---------- 逾時回收 ----------
 
@@ -248,7 +275,7 @@ class MarketJobManager:
             try:
                 self._reap_once()
             except Exception:
-                pass  # 收屍執行緒不能死
+                log.exception("回收同業比價工作時出錯")  # 收屍執行緒不能死
 
     def _reap_once(self) -> None:
         now = time.time()

@@ -14,7 +14,7 @@ import time
 import requests
 from bs4 import BeautifulSoup
 
-from .base import SourceError
+from .base import BlockedError, SourceError, check_blocked
 
 TIMEOUT = 20
 MAX_PAGES = 60      # 安全上限，避免站方一直回同樣的頁時無限翻下去
@@ -41,15 +41,23 @@ def text_of(node, cls) -> str:
 
 
 def fetch(session: requests.Session, url: str, rep, retry: int = 3):
-    """加上 timeout 與重試，避免單次連線失敗就中斷整批爬取。"""
+    """加上 timeout 與重試，避免單次連線失敗就中斷整批爬取。
+
+    被擋下（403 那類）不重試、直接丟 BlockedError。以前這裡不看狀態碼，被擋的
+    頁面解析不出商品，就被當成「這一類翻完了」—— 資料悄悄少一截，最後還被報成
+    「版型可能已改版」，方向完全錯。
+    """
     for attempt in range(retry):
         try:
-            return session.get(url, timeout=TIMEOUT)
+            resp = session.get(url, timeout=TIMEOUT)
         except requests.RequestException as e:
             if attempt == retry - 1:
                 raise
             rep.log(f"　　[重試 {attempt + 1}/{retry}] {e}")
             time.sleep(2 * (attempt + 1))
+            continue
+        check_blocked("昇恆昌", resp.status_code, "everrich")
+        return resp
 
 
 def parse_page(soup, cate: str) -> list[dict]:
@@ -72,15 +80,20 @@ def parse_page(soup, cate: str) -> list[dict]:
     return rows
 
 
-def scrape_category(session: requests.Session, base_url: str, rep) -> list[dict]:
+def scrape_category(session: requests.Session, base_url: str, rep) -> tuple[list[dict], int | None]:
+    """抓一個分類。回傳 (商品, 被擋時的狀態碼或 None)；被擋之前抓到的照樣回傳。"""
     rows: list[dict] = []
     cate = ""
+    blocked = None
     for page in range(1, MAX_PAGES + 1):
         if rep.should_stop():
             break
         target = f"{base_url}?page={page}&show_count={SHOW_COUNT}"
         try:
             html = fetch(session, target, rep)
+        except BlockedError as e:
+            blocked = e.status
+            break
         except requests.RequestException as e:
             rep.log(f"　　! {base_url} 第 {page} 頁連線失敗，跳過這一類：{e}")
             break
@@ -100,7 +113,7 @@ def scrape_category(session: requests.Session, base_url: str, rep) -> list[dict]
         rep.add_rows(len(got))
 
     rep.log(f"　　{cate or base_url}：{len(rows)} 件")
-    return rows
+    return rows, blocked
 
 
 def crawl(rep) -> list[dict]:
@@ -109,13 +122,14 @@ def crawl(rep) -> list[dict]:
 
     all_rows: list[dict] = []
     ok_categories = 0
+    blocked = None
     with requests.Session() as session:
         session.headers.update(HEADERS)
         for base_url in URLS:
             if rep.should_stop():
                 break
             try:
-                got = scrape_category(session, base_url, rep)
+                got, blocked = scrape_category(session, base_url, rep)
             except Exception as e:
                 rep.log(f"　　! {base_url} 失敗：{type(e).__name__}: {e}")
                 got = []
@@ -123,7 +137,12 @@ def crawl(rep) -> list[dict]:
                 ok_categories += 1
             all_rows.extend(got)
             rep.step()
+            if blocked:
+                rep.log(f"　　被擋下（HTTP {blocked}），其餘分類不再嘗試")
+                break
 
+    if blocked and not all_rows:
+        raise BlockedError("昇恆昌", blocked, "everrich")
     if ok_categories == 0 and not rep.should_stop():
         # 八個分類一件都沒抓到 —— 商品區塊的 class 名稱多半被站方改掉了
         raise SourceError(

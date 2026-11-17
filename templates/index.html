@@ -18,8 +18,8 @@
   </div>
 {% else %}
   <div class="tabs" role="tablist">
-    <button type="button" class="tab active" data-job="loading">裝載表</button>
-    <button type="button" class="tab" data-job="sales">銷售詳情報表</button>
+    <button type="button" class="tab active" role="tab" data-job="loading">裝載表</button>
+    <button type="button" class="tab" role="tab" data-job="sales">銷售詳情報表</button>
   </div>
 
   <form method="post" action="{{ url_for('login') }}" id="login-form">
@@ -33,7 +33,7 @@
 
     <div id="pane-loading">
       <label for="target_date">航班起飛日期</label>
-      <input type="date" id="target_date" name="target_date" value="{{ today }}">
+      <input type="date" id="target_date" name="target_date" value="{{ today }}" required>
       <p class="hint">裝載表會把 KHH、TPE 兩站當天的資料做成一個 Excel，TPE、KHH 各一張工作表。</p>
     </div>
 
@@ -41,11 +41,11 @@
       <div class="range">
         <div>
           <label for="date_from">起始日期</label>
-          <input type="date" id="date_from" name="date_from" value="{{ month_start }}">
+          <input type="date" id="date_from" name="date_from" value="{{ month_start }}" required>
         </div>
         <div>
           <label for="date_to">結束日期</label>
-          <input type="date" id="date_to" name="date_to" value="{{ month_end }}">
+          <input type="date" id="date_to" name="date_to" value="{{ month_end }}" required>
         </div>
       </div>
       <p class="hint">預設當月 1 號到今天，兩個日期都可以自己改。</p>
@@ -62,19 +62,6 @@
 </div>
 
 <style>
-  .tabs {
-    display: flex; gap: 4px; margin: 14px 0 20px;
-    padding: 4px; border-radius: 10px; background: #eaeef3;
-  }
-  .tab {
-    flex: 1; margin: 0; padding: 8px 10px;
-    background: transparent; color: var(--muted);
-    border: 0; border-radius: 7px;
-    font-size: 14px; font-weight: 600; cursor: pointer;
-    transition: background .15s, color .15s;
-  }
-  .tab:hover { color: var(--ink); }
-  .tab.active { background: #fff; color: var(--brand); box-shadow: 0 1px 2px rgba(16,24,40,.1); }
   .hint { margin: 8px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
   .ext-banner {
     margin: 16px 0 4px; padding: 18px 16px;
@@ -88,8 +75,6 @@
   }
   .ext-link:hover { background: #f3f8ff; }
   .ext-note { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.7; }
-  .range { display: flex; gap: 12px; }
-  .range > div { flex: 1; }
   .check {
     display: flex; align-items: center; gap: 8px;
     margin-top: 18px; font-weight: 400; font-size: 13px; color: var(--muted);
@@ -105,28 +90,11 @@
 
   const userEl = document.getElementById('username');
   const rememberEl = document.getElementById('remember');
-  const jobEl = document.getElementById('job_type');
-  const panes = { loading: document.getElementById('pane-loading'),
-                  sales: document.getElementById('pane-sales') };
   const KEY = 'ism_username';
   const JOB_KEY = 'ism_job_type';
 
-  function selectJob(job) {
-    jobEl.value = job;
-    for (const [k, pane] of Object.entries(panes)) {
-      pane.hidden = (k !== job);
-      // 隱藏的欄位要一起停用，否則瀏覽器仍會對 required 的空欄位做驗證，
-      // 而使用者根本看不到那個欄位，只會覺得按了送出沒反應
-      pane.querySelectorAll('input').forEach(i => { i.disabled = (k !== job); });
-    }
-    document.querySelectorAll('.tab').forEach(t => {
-      t.classList.toggle('active', t.dataset.job === job);
-    });
+  const selectJob = bindJobTabs(function (job) {
     try { localStorage.setItem(JOB_KEY, job); } catch (e) {}
-  }
-
-  document.querySelectorAll('.tab').forEach(t => {
-    t.addEventListener('click', () => selectJob(t.dataset.job));
   });
 
   // 只記帳號。密碼一律交給瀏覽器內建的密碼管理員（存在 OS 金鑰庫、有加密、
