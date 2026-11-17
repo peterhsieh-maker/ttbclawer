@@ -132,6 +132,7 @@ def scrape_classify(session: requests.Session, classify_url: str, rep) -> list[d
     rows = [product_to_row(p, category) for p in parse_product_list(html)]
     rep.add_rows(len(rows))
 
+    failed_pages = 0
     if n_pages > 1:
         # 第 2 ~ n 頁併發抓
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -144,12 +145,15 @@ def scrape_classify(session: requests.Session, classify_url: str, rep) -> list[d
                 try:
                     html_p = fut.result()
                 except Exception as e:
+                    failed_pages += 1
                     rep.log(f"　　! {category} 第 {page_no} 頁失敗：{e}")
                     continue
                 more = [product_to_row(p, category) for p in parse_product_list(html_p)]
                 rows.extend(more)
                 rep.add_rows(len(more))
 
+    if failed_pages:
+        rep.warn(f"「{category}」有 {failed_pages} 頁沒抓到，資料不完整")
     rep.log(f"　　{category}：{len(rows)} 件（站方標示 {total} 件、共 {n_pages} 頁）")
     return rows
 
@@ -187,4 +191,8 @@ def crawl(rep) -> list[dict]:
     if failed == len(LINKS):
         # 全部分類都失敗、又不是被擋 —— 那就真的是站台結構變了
         raise SourceError("新光三越所有分類都抓取失敗，站台結構可能已改版")
+    if blocked:
+        rep.warn(f"抓到一半被對方擋下（HTTP {blocked}），後面的分類沒抓到，資料不完整")
+    elif failed:
+        rep.warn(f"有 {failed} 個分類抓取失敗，資料不完整")
     return all_rows

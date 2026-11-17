@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from .base import BlockedError, SourceError, check_blocked
+from .base import BLOCK_STREAK_LIMIT, BlockedError, SourceError, check_blocked
 
 URL = "https://www.evaskyshop.com/skyshop/tc/Brands"
 DELAY_SEC = 0.3
@@ -130,6 +130,9 @@ def crawl(rep) -> list[dict]:
 
     all_rows: list[dict] = []
     failed = 0
+    blocked = 0             # 被擋下而沒抓到的品牌數
+    streak = 0              # 目前連續被擋幾個
+    blocked_status = None
     for brand in brands:
         if rep.should_stop():
             break
@@ -140,12 +143,17 @@ def crawl(rep) -> list[dict]:
                        else fetch_products_from_brand)
             fronts = fetcher(origin, lang, brand["品牌ID"], brand["URL"], rep)
             rows = parse_products(fronts, origin, lang, brand["品牌名稱"], category)
+            streak = 0
         except BlockedError as e:
-            if not all_rows:
-                raise
-            # 抓到一半才被擋：已經到手的照樣交出去，剩下的品牌不再打
-            rep.log(f"　　被擋下（HTTP {e.status}），其餘品牌不再嘗試")
-            break
+            # 單獨一個品牌被擋（多半是一時限流）就跳過它繼續；連續好幾個才整站收手
+            blocked += 1
+            streak += 1
+            blocked_status = e.status
+            rows = []
+            if streak >= BLOCK_STREAK_LIMIT:
+                rep.log(f"　　連續 {streak} 個品牌被擋下（HTTP {e.status}），其餘品牌不再嘗試")
+                break
+            rep.log(f"　　! {brand['品牌名稱']} 被擋下（HTTP {e.status}），先跳過")
         except Exception as e:
             failed += 1
             rep.log(f"　　! {brand['品牌名稱']} 失敗：{type(e).__name__}: {e}")
@@ -154,5 +162,11 @@ def crawl(rep) -> list[dict]:
         rep.step(len(rows))
         time.sleep(DELAY_SEC)
 
+    if blocked and not all_rows:
+        raise BlockedError("長榮", blocked_status, "eva")
+    if blocked:
+        rep.warn(f"有品牌被對方擋下（HTTP {blocked_status}）沒抓到，資料不完整")
+    if failed:
+        rep.warn(f"有 {failed} 個品牌抓取失敗，資料不完整")
     rep.log(f"長榮：{len(all_rows)} 件商品" + (f"（{failed} 個品牌失敗）" if failed else ""))
     return all_rows

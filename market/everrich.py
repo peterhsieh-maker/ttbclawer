@@ -143,6 +143,8 @@ def crawl(rep) -> list[dict]:
 
     if blocked and not all_rows:
         raise BlockedError("昇恆昌", blocked, "everrich")
+    if blocked:
+        rep.warn(f"抓到一半被對方擋下（HTTP {blocked}），後面的分類沒抓到，資料不完整")
     if ok_categories == 0 and not rep.should_stop():
         # 八個分類一件都沒抓到 —— 商品區塊的 class 名稱多半被站方改掉了
         raise SourceError(

@@ -23,7 +23,11 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 BASE = "/P25184W01"
-USERS = {"tester": "secret"}
+USER = "tester"
+# 密碼刻意取一個不可能在別處出現的字串：測試會掃整個暫存資料夾，確認它沒有
+# 被任何東西（瀏覽器 profile、chromedriver 的 log、我們自己的 log）寫到磁碟上。
+PASSWORD = "pw-7Kq2-ZXv9"
+USERS = {USER: PASSWORD}
 CODES = ["A1B2", "C3D4", "E5F6", "G7H8", "J9K0", "L1M2"]
 
 # 特別安排的日期；其餘日期一律 TPE 3 張、KHH 1 張
@@ -265,7 +269,7 @@ def create_app() -> Flask:
     lock = threading.Lock()
     # 測試程式用來確認「到底打了幾次」的計數器，以及模擬登入過期的開關
     stats = {"login_posts": 0, "loading_queries": [], "sales_queries": 0, "exports": 0}
-    state = {"expired": False, "login_delay": 0.0}
+    state = {"expired": False, "login_delay": 0.0, "no_export": False}
 
     def authed() -> bool:
         return request.cookies.get("fake_isms_auth") == "1" and not state["expired"]
@@ -336,6 +340,8 @@ def create_app() -> Flask:
     def export_loading():
         with lock:
             stats["exports"] += 1
+        if state["no_export"]:
+            return "", 204       # 按了匯出但什麼都沒下載下來
         return xlsx(loading_workbook(request.args.get("date", "")), "裝載表狀態查詢.xlsx")
 
     @app.route(BASE + "/SMSW0409/Export")
@@ -358,7 +364,12 @@ def create_app() -> Flask:
     def reset_stats():
         with lock:
             stats.update(login_posts=0, loading_queries=[], sales_queries=0, exports=0)
-        state.update(expired=False, login_delay=0.0)
+        state.update(expired=False, login_delay=0.0, no_export=False)
+        return jsonify({"ok": True})
+
+    @app.route("/__no_export", methods=["POST"])
+    def no_export():
+        state["no_export"] = True   # 之後按匯出都不會有檔案下來
         return jsonify({"ok": True})
 
     @app.route("/__expire", methods=["POST"])
@@ -387,5 +398,5 @@ if __name__ == "__main__":
     import sys
 
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 18200
-    print(f"fake ISMS on http://127.0.0.1:{port}{BASE}/  （帳號 tester／密碼 secret）")
+    print(f"fake ISMS on http://127.0.0.1:{port}{BASE}/  （帳號 {USER}／密碼 {PASSWORD}）")
     create_app().run(host="127.0.0.1", port=port, threaded=True)

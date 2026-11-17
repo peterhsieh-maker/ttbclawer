@@ -166,40 +166,48 @@ def _powershell() -> str:
     return str(exe) if exe.exists() else (shutil.which("powershell") or shutil.which("pwsh") or "powershell")
 
 
-def find_processes(images: tuple[str, ...], token: str) -> list[int]:
-    """找出命令列含有 token 的行程（Windows 上限定在 images 這幾個執行檔名稱）。"""
+def process_command_lines(images: tuple[str, ...]) -> dict[int, str]:
+    """列出 images 這幾種執行檔目前在跑的行程：pid → 完整命令列。
+
+    images 寫 Windows 的檔名（chrome.exe）。Linux 上沒有副檔名、Chrome 也可能叫
+    chromium，所以改用名稱的前五個字去比對命令列（chrom、cloud）。
+    """
     if os.name != "nt":
-        return _find_processes_posix(token)
-    # token 走環境變數傳進去，不拼進指令字串，路徑裡有引號也不會出事
+        stems = {name.split(".")[0][:5] for name in images}
+        found: dict[int, str] = {}
+        me = os.getpid()
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                pid = int(entry.name)
+                if pid == me:
+                    continue
+                cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            except (OSError, ValueError):
+                continue
+            if any(stem in cmd for stem in stems):
+                found[pid] = cmd
+        return found
+
     names = " OR ".join(f"Name='{n}'" for n in images)
     script = (
-        "$t=$env:TTB_FIND_TOKEN; "
         f"Get-CimInstance Win32_Process -Filter \"{names}\" | "
-        "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($t) } | "
-        "ForEach-Object { $_.ProcessId }"
+        "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
     )
     out = subprocess.run(
         [_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
-        env={**os.environ, "TTB_FIND_TOKEN": token},
-        capture_output=True, text=True, timeout=90, creationflags=_NO_WINDOW,
+        capture_output=True, text=True, errors="replace", timeout=90, creationflags=_NO_WINDOW,
     )
-    return [int(x) for x in (out.stdout or "").split() if x.isdigit()]
-
-
-def _find_processes_posix(token: str) -> list[int]:
-    found = []
-    me = os.getpid()
-    for entry in Path("/proc").glob("[0-9]*"):
-        try:
-            pid = int(entry.name)
-            if pid == me:
-                continue
-            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-        except (OSError, ValueError):
-            continue
-        if token in cmdline and "chrom" in cmdline:
-            found.append(pid)
+    found = {}
+    for line in (out.stdout or "").splitlines():
+        pid, _, cmd = line.partition("\t")
+        if pid.strip().isdigit():
+            found[int(pid)] = cmd
     return found
+
+
+def find_processes(images: tuple[str, ...], token: str) -> list[int]:
+    """找出命令列含有 token 的行程（限定在 images 這幾種執行檔）。"""
+    return [pid for pid, cmd in process_command_lines(images).items() if token in cmd]
 
 
 def sweep_stale_runs() -> int:
@@ -309,7 +317,16 @@ def _options(profile_dir: Path, download_dir: Path) -> Options:
 def _service(profile_dir: Path, driver_path: str | None) -> Service:
     # --log-path 有兩個用處：Chrome 起不來時有 log 可看；更重要的是讓 chromedriver
     # 的命令列裡也帶著這個 session 的資料夾名字，主人死掉時收得到它（見 sweep）。
-    args = [f"--log-path={profile_dir.parent / 'chromedriver.log'}"]
+    #
+    # --log-level=WARNING 一定要跟著給，不是可有可無：chromedriver 只要指定了
+    # --log-path 就會自動把等級拉到 INFO，而 INFO 會把每一個指令連內容記下來 ——
+    # 包括 send_keys 打進去的帳號、密碼、驗證碼。實測過：少了這個旗標，密碼就以
+    # 明文躺在暫存資料夾的 chromedriver.log 裡，直接違反「密碼不落地」。
+    # tests/e2e_isms.py 每次都會掃整個暫存資料夾確認找不到密碼。
+    args = [
+        f"--log-path={profile_dir.parent / 'chromedriver.log'}",
+        "--log-level=WARNING",
+    ]
     if driver_path:
         return Service(executable_path=driver_path, service_args=args)
     return Service(service_args=args)
@@ -389,6 +406,14 @@ def destroy_session_dir(driver, session_dir: Path | None) -> None:
     """關瀏覽器、刪掉這個 session 的整個資料夾。正常關不掉就直接砍行程再刪。"""
     clean = quit_driver(driver)
     if session_dir is None:
+        return
+    if os.name != "nt":
+        # Linux 上「刪不刪得掉資料夾」看不出瀏覽器還在不在（檔案被開著照樣刪得掉），
+        # 而 Selenium 的 quit() 出錯也不會講。掃一次 /proc 很便宜，所以一律照
+        # 資料夾名字確認沒有殘留的行程，不等出問題才找。
+        kill_processes_matching(session_dir.name)
+        if not rmtree_retry(session_dir, attempts=3):
+            log.warning("暫存資料夾刪不乾淨：%s", session_dir)
         return
     if clean and rmtree_retry(session_dir, attempts=4):
         return

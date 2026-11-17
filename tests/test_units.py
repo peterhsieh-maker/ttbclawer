@@ -264,6 +264,18 @@ class MarketJobsTest(unittest.TestCase):
         self.assertEqual(job.sources["bad"].error, "版型改了")      # 給人看的訊息不加型別名稱
         self.assertEqual(len(job.files), 1)                          # 抓到 0 筆不產生空檔
 
+    def test_incomplete_source_is_flagged_not_hidden(self):
+        def partial(rep):
+            rep.warn("有品牌被對方擋下（HTTP 429）沒抓到，資料不完整")
+            return [{"name": "x", "price": "1"}]
+
+        job = self.run_job({"p": fake_source("p", "半站", partial)})
+        snap = job.sources["p"]
+        self.assertEqual(snap.state, "done")               # 檔案照樣交出去
+        self.assertIn("資料不完整", snap.warning)          # 但畫面上要看得到它是殘缺的
+        self.assertEqual(len(job.files), 1)
+        self.assertTrue(any("半站 的資料不完整" in line for line in job.logs))
+
     def test_all_fail_and_stop(self):
         job = self.run_job({"empty": fake_source("empty", "空站", lambda rep: [])})
         self.assertEqual(job.state, "error")
@@ -290,9 +302,13 @@ class MarketJobsTest(unittest.TestCase):
 class FakeReporter:
     def __init__(self):
         self.lines = []
+        self.warnings = []
 
     def log(self, message):
         self.lines.append(message)
+
+    def warn(self, message):
+        self.warnings.append(message)
 
     def set_total(self, n):
         pass
@@ -350,6 +366,8 @@ class BlockedTest(unittest.TestCase):
         self.assertEqual(rows, [{"name": "N", "price": "1200", "url": "/p/1", "category": "保養", "brand": "B"}])
         self.assertEqual(len(calls), 2)                    # 被擋就停手，不再打其餘七個分類
         self.assertTrue(any("被擋下（HTTP 429）" in line for line in rep.lines))
+        self.assertEqual(len(rep.warnings), 1)             # 檔案交得出去，但要標成不完整
+        self.assertIn("資料不完整", rep.warnings[0])
 
     def test_everrich_normal_end_of_category(self):
         pages = iter([FakeResponse(200, EVERRICH_PAGE), FakeResponse(200, "<html></html>")] * len(everrich.URLS))
@@ -369,6 +387,58 @@ class BlockedTest(unittest.TestCase):
             with self.assertRaises(market_base.SourceError) as ctx:
                 eva.crawl(FakeReporter())
         self.assertNotIsInstance(ctx.exception, market_base.BlockedError)
+
+    def eva_urlopen(self, blocked_ids):
+        """假的長榮 API：六個品牌，blocked_ids 裡的回 429，其餘各一件商品。"""
+        import json as _json
+
+        brands = {str(i): {"id": str(i), "name": f"牌{i}", "brandSite": None} for i in range(1, 7)}
+        menu = {"landingPageCategories": [{"allBrandDic": {"A": {"byID": brands}, "allLetters": []}}]}
+        calls = []
+
+        class Resp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return _json.dumps(self.payload).encode("utf-8")
+
+        def urlopen(req, timeout=None):
+            url = req.full_url
+            calls.append(url)
+            if "main-menu" in url:
+                return Resp(menu)
+            brand_id = url.split("/api/brand/")[1].split("?")[0]
+            if brand_id in blocked_ids:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            return Resp({"productFronts": [{"viewProduct": {"prod_Id": brand_id, "prod_Tc_Nm": f"品{brand_id}",
+                                                            "price_Twd": 100}}]})
+
+        return urlopen, calls
+
+    def test_eva_single_blocked_brand_is_skipped_and_flagged(self):
+        urlopen, calls = self.eva_urlopen({"3"})
+        rep = FakeReporter()
+        with mock.patch.object(eva, "urlopen", urlopen), mock.patch.object(eva, "DELAY_SEC", 0):
+            rows = eva.crawl(rep)
+        self.assertEqual(sorted(r["name"] for r in rows), ["品1", "品2", "品4", "品5", "品6"])  # 只少被擋的那一個
+        self.assertEqual(len(calls), 7)                    # 清單 1 次＋六個品牌都有問
+        self.assertTrue(any("資料不完整" in w for w in rep.warnings))
+
+    def test_eva_stops_after_consecutive_blocks(self):
+        urlopen, calls = self.eva_urlopen({"2", "3", "4", "5", "6"})
+        rep = FakeReporter()
+        with mock.patch.object(eva, "urlopen", urlopen), mock.patch.object(eva, "DELAY_SEC", 0):
+            rows = eva.crawl(rep)
+        self.assertEqual([r["name"] for r in rows], ["品1"])
+        self.assertEqual(len(calls), 1 + 1 + market_base.BLOCK_STREAK_LIMIT)   # 連續三個被擋就收手
+        self.assertTrue(rep.warnings)
 
     def test_starlux_blocked(self):
         with mock.patch("requests.Session.get", return_value=FakeResponse(403)), \
@@ -482,6 +552,65 @@ class SessionTest(unittest.TestCase):
             self.assertIsNotNone(manager.get(c.sid))
             manager.shutdown(timeout=5)
             self.assertEqual(manager.count(), 0)
+
+
+# ---------- service.py 的判斷 ----------
+
+
+class ServiceTest(unittest.TestCase):
+    """只測「怎麼認」的那幾個純判斷，全部用假資料，不會真的去動任何行程。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import service
+
+        cls.service = service
+
+    def test_tunnel_is_matched_by_exact_port(self):
+        procs = {
+            1: r".\cloudflared.exe  tunnel --url http://localhost:8080",
+            2: r"cloudflared.exe tunnel --url http://localhost:80 --metrics 127.0.0.1:20250",
+            3: r"cloudflared.exe tunnel --url http://localhost:18180 --metrics 127.0.0.1:20251",
+        }
+        with mock.patch.object(browser, "process_command_lines", return_value=procs):
+            for port, expected in ((8080, [1]), (80, [2]), (18180, [3]), (808, []), (1818, [])):
+                with mock.patch.object(self.service, "PORT", port):
+                    self.assertEqual(self.service._tunnel_pids(), expected, port)
+
+    def test_no_tunnel_for_this_port_means_no_url(self):
+        # 別的埠的通道在跑、metrics 也問得到網址，但那不是我們的
+        with mock.patch.object(self.service, "_tunnel_state", return_value=None), \
+                mock.patch.object(self.service, "_tunnel_pids", return_value=[]), \
+                mock.patch.object(self.service, "_probe_metrics", return_value="https://someone-else.example"):
+            self.assertIsNone(self.service.tunnel_url())
+        with mock.patch.object(self.service, "_tunnel_state", return_value=None), \
+                mock.patch.object(self.service, "_tunnel_pids", return_value=[7]), \
+                mock.patch.object(self.service, "_probe_metrics", return_value="https://ours.example"):
+            self.assertEqual(self.service.tunnel_url(), "https://ours.example")
+
+    def test_health_only_accepts_this_app(self):
+        for payload, ours in (
+            ({"ok": True, "active_sessions": 0}, True),            # 舊版的回應也認得
+            ({"ok": True, "active_sessions": 1, "version": "abc1234"}, True),
+            ({"status": "ok"}, False),                             # 別的程式的 healthz
+            ({"ok": False, "active_sessions": 0}, False),
+            (["ok"], False),
+            (None, False),
+        ):
+            with mock.patch.object(self.service, "_get_json", return_value=payload):
+                self.assertEqual(self.service.health() is not None, ours, payload)
+
+    def test_netstat_parsing(self):
+        out = (
+            "  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       27148\n"
+            "  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       6824\n"
+            "  TCP    0.0.0.0:18080          0.0.0.0:0              LISTENING       999\n"
+            "  TCP    127.0.0.1:8080         127.0.0.1:51000        ESTABLISHED     6824\n"
+        )
+        with mock.patch.object(self.service, "_run", return_value=out), \
+                mock.patch.object(self.service, "IS_WINDOWS", True):
+            self.assertEqual(self.service.listening_pids(8080), [27148, 6824])
+            self.assertEqual(self.service.listening_pids(80), [])
 
 
 # ---------- 路由 ----------

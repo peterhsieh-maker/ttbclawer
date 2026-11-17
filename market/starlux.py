@@ -17,7 +17,14 @@ from urllib.parse import urlencode, urljoin, urlparse, urlunparse, parse_qsl
 import requests
 from bs4 import BeautifulSoup
 
-from .base import BLOCK_STATUSES, BlockedError, SourceError, check_blocked, http_status
+from .base import (
+    BLOCK_STATUSES,
+    BLOCK_STREAK_LIMIT,
+    BlockedError,
+    SourceError,
+    check_blocked,
+    http_status,
+)
 
 BASE = "https://beshopping.jx-starlux.com"
 LIST_URL = f"{BASE}/Brand/List"
@@ -179,27 +186,44 @@ def crawl(rep) -> list[dict]:
 
         all_rows: list[dict] = []
         short = []
+        failed = 0
+        blocked = 0             # 被擋下而沒抓到的品牌數
+        streak = 0              # 目前連續被擋幾個
+        blocked_status = None
         for brand_id, url in brands:
             if rep.should_stop():
                 break
             try:
                 name, products, total = fetch_brand_page(session, url)
+                streak = 0
             except Exception as e:
+                products, total, name = [], None, ""
                 status = http_status(e)
                 if status in BLOCK_STATUSES:
-                    if not all_rows:
-                        raise BlockedError("星宇", status, "starlux") from e
-                    # 抓到一半才被擋：已經到手的照樣交出去，剩下的品牌不再打
-                    rep.log(f"　　被擋下（HTTP {status}），其餘品牌不再嘗試")
-                    break
-                rep.log(f"　　! {brand_id} 失敗：{type(e).__name__}: {e}")
-                products, total, name = [], None, ""
+                    # 單獨一個品牌被擋（多半是一時限流）就跳過它繼續；
+                    # 連續好幾個才整站收手
+                    blocked += 1
+                    streak += 1
+                    blocked_status = status
+                    if streak >= BLOCK_STREAK_LIMIT:
+                        rep.log(f"　　連續 {streak} 個品牌被擋下（HTTP {status}），其餘品牌不再嘗試")
+                        break
+                    rep.log(f"　　! {brand_id} 被擋下（HTTP {status}），先跳過")
+                else:
+                    failed += 1
+                    rep.log(f"　　! {brand_id} 失敗：{type(e).__name__}: {e}")
             if total is not None and len(products) < total:
                 short.append(f"{name or brand_id}({len(products)}/{total})")
             all_rows.extend(products)
             rep.step(len(products))
             time.sleep(DELAY_SEC)
 
+    if blocked and not all_rows:
+        raise BlockedError("星宇", blocked_status, "starlux")
+    if blocked:
+        rep.warn(f"有品牌被對方擋下（HTTP {blocked_status}）沒抓到，資料不完整")
+    if failed:
+        rep.warn(f"有 {failed} 個品牌抓取失敗，資料不完整")
     rep.log(f"星宇：{len(all_rows)} 件商品")
     if short:
         rep.log(f"　　以下品牌抓到的比網頁宣稱的少：{', '.join(short[:10])}")

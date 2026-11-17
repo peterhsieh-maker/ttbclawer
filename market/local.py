@@ -98,7 +98,11 @@ def run_one(key: str, outdir: Path, day: date) -> tuple[bool, str]:
 
     path = outdir / output_name(src, day)
     path.write_bytes(to_xlsx(rows, src.columns, src.numeric, sheet_title=src.label))
-    return True, f"{len(rows)} 筆 -> {path}（{time.monotonic() - started:.0f} 秒）"
+    detail = f"{len(rows)} 筆 -> {path}（{time.monotonic() - started:.0f} 秒）"
+    if state.warning:
+        # 檔案有產出但資料不完整，要在最後的總結裡看得到
+        detail += f"　⚠ 資料不完整：{state.warning}"
+    return True, detail
 
 
 def main(argv=None) -> int:

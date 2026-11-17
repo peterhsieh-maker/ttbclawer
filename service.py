@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -162,7 +163,24 @@ def spawn_detached(args: list[str]) -> subprocess.Popen:
 
 
 def health():
-    return _get_json(f"http://127.0.0.1:{PORT}/healthz")
+    """這個網站的 /healthz；埠上沒有東西、或回應的不是這個網站，都回 None。"""
+    h = _get_json(f"http://127.0.0.1:{PORT}/healthz")
+    # 認「長得像我們的回應」，而不是任何一個會回 JSON 的東西：別的程式剛好也佔著
+    # 這個埠、也有 /healthz 的話，不能把它當成自己人去重啟或停掉。
+    if isinstance(h, dict) and h.get("ok") is True and "active_sessions" in h:
+        return h
+    return None
+
+
+def _port_answers() -> bool:
+    """埠上有東西在回應 HTTP 嗎（不管是不是這個網站）。"""
+    try:
+        with _local.open(f"http://127.0.0.1:{PORT}/healthz", timeout=3):
+            return True
+    except urllib.error.HTTPError:
+        return True          # 有回應，只是不是 200
+    except Exception:
+        return False
 
 
 def _describe(h: dict) -> str:
@@ -237,6 +255,10 @@ def stop_server(force: bool = False) -> bool:
             return False
 
     h = health()
+    if h is None and _port_answers() and not force:
+        print(f"埠 {PORT} 上的程式有在回應，但看起來不是這個網站，不動它。")
+        print("確定就是它的話請加 --force。")
+        return False
     busy = _busy(h)
     if busy and not force:
         print(f"現在有人在用（{_describe(h)}）。")
@@ -273,12 +295,53 @@ def _sweep() -> None:
 # ---------- 通道 ----------
 
 
+def _tunnel_state() -> dict | None:
+    """這支程式上次開通道時記下的 {pid, port, metrics_port}。"""
+    try:
+        state = json.loads(TUNNEL_STATE.read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) and state.get("port") == PORT else None
+    except (OSError, ValueError):
+        return None
+
+
+def _tunnel_pids() -> list[int]:
+    """連到「這個埠」的 cloudflared 行程。
+
+    比對的是命令列裡的 localhost:<埠>，而且後面不能再接數字 —— 不然 80 會把
+    8080 的通道也算進來。
+    """
+    pattern = re.compile(rf"localhost:{PORT}(?!\d)")
+    try:
+        from scraper import browser   # 用到才載入：它會連帶載入 selenium
+
+        procs = browser.process_command_lines(("cloudflared.exe",))
+    except Exception:
+        return []
+    return [pid for pid, cmd in procs.items() if pattern.search(cmd)]
+
+
+def _probe_metrics(port: int) -> str | None:
+    info = _get_json(f"http://127.0.0.1:{port}/quicktunnel", timeout=2)
+    if isinstance(info, dict) and info.get("hostname"):
+        return f"https://{info['hostname']}"
+    return None
+
+
 def tunnel_url() -> str | None:
-    """正在跑的通道的對外網址；沒有通道回 None。"""
+    """連到這個埠的通道的對外網址；沒有就回 None。"""
+    state = _tunnel_state()
+    if state:
+        url = _probe_metrics(int(state.get("metrics_port") or METRICS_PORT))
+        if url:
+            return url
+    # 不是這支程式開的通道（手動下指令開的）：先確認真的有一條是連到這個埠的，
+    # 才去問網址。這台電腦上可能同時有別的通道在跑，不能把別人的網址當成自己的。
+    if not _tunnel_pids():
+        return None
     for port in METRICS_PROBE:
-        info = _get_json(f"http://127.0.0.1:{port}/quicktunnel", timeout=2)
-        if info and info.get("hostname"):
-            return f"https://{info['hostname']}"
+        url = _probe_metrics(port)
+        if url:
+            return url
     return None
 
 
@@ -348,18 +411,8 @@ def _remember_url(url: str) -> None:
 
 
 def stop_tunnel() -> bool:
-    pids: list[int] = []
-    try:
-        state = json.loads(TUNNEL_STATE.read_text(encoding="utf-8"))
-        pid = int(state.get("pid", 0))
-        if state.get("port") == PORT and "cloudflared" in process_name(pid).lower():
-            pids.append(pid)
-    except (OSError, ValueError):
-        pass
-    # 不是這支程式開的（手動下指令開的）就照命令列找：連到這個埠的那一條
-    for pid in find_pids("cloudflared.exe", f"localhost:{PORT}"):
-        if pid not in pids:
-            pids.append(pid)
+    # 照命令列找：連到這個埠的那一條（不管是這支程式開的還是手動開的）
+    pids = _tunnel_pids()
 
     if not pids:
         print("通道沒有在跑。")

@@ -78,6 +78,7 @@
   .chip.running { background: #e8f1fb; color: var(--brand); }
   .chip.done { background: #ecfdf3; color: #05603a; }
   .chip.error { background: var(--danger-bg); color: var(--danger); }
+  .chip.warn { background: #fffaeb; color: #b54708; }
 
   .src-prog { margin-top: 10px; }
   .src-prog[hidden] { display: none; }
@@ -88,6 +89,7 @@
   }
   .bar-fill.done { background: #067647; }
   .bar-fill.bad { background: var(--danger); }
+  .bar-fill.warn { background: #dc6803; }
   .src-stat {
     margin-top: 5px; color: var(--muted); font-size: 12.5px;
     font-variant-numeric: tabular-nums;
@@ -104,6 +106,7 @@
   .notice[hidden] { display: none; }
   .notice.bad { border-color: #fecdca; background: var(--danger-bg); color: var(--danger); }
   .notice.good { border-color: #a6e0bd; background: #ecfdf3; color: #05603a; }
+  .notice.warn { border-color: #fedf89; background: #fffaeb; color: #b54708; }
 
   .downloads { margin-top: 18px; }
   .downloads[hidden] { display: none; }
@@ -183,9 +186,12 @@
     const el = row(s.key);
     if (!el) return;
 
+    // 有檔案但資料不完整（抓到一半被擋、有品牌沒抓到）：不能只標「完成」，
+    // 拿這份檔去比價的人要一眼看得出它是殘缺的。
+    const partial = s.state === 'done' && !!s.warning;
     const chip = el.querySelector('.chip');
-    chip.textContent = STATE_TEXT[s.state] || s.state;
-    chip.className = 'chip ' + s.state;
+    chip.textContent = partial ? '完成（不完整）' : (STATE_TEXT[s.state] || s.state);
+    chip.className = 'chip ' + (partial ? 'warn' : s.state);
     chip.hidden = false;
 
     const prog = el.querySelector('.src-prog');
@@ -197,11 +203,14 @@
 
     const pct = s.total > 0 ? Math.min(100, Math.round(s.done / s.total * 100)) : 0;
     fill.style.width = (s.state === 'done' ? 100 : pct) + '%';
-    fill.classList.toggle('done', s.state === 'done');
+    fill.classList.toggle('done', s.state === 'done' && !partial);
+    fill.classList.toggle('warn', partial);
     fill.classList.toggle('bad', s.state === 'error');
 
     if (s.state === 'error') {
       stat.textContent = s.error || '失敗';
+    } else if (partial) {
+      stat.textContent = `已抓 ${s.rows} 筆，但${s.warning}`;
     } else if (s.total > 0) {
       stat.textContent = `${s.done}/${s.total}　已抓 ${s.rows} 筆`;
     } else {
@@ -253,9 +262,13 @@
 
     if (d.state === 'done') {
       const failed = d.sources.filter(s => s.state === 'error');
-      note(failed.length
-        ? `完成，但有 ${failed.length} 個來源失敗：${failed.map(s => s.label).join('、')}`
-        : '全部完成，點下面的檔案下載。', failed.length ? '' : 'good');
+      const partial = d.sources.filter(s => s.state === 'done' && s.warning);
+      const problems = [];
+      if (failed.length) problems.push(`${failed.map(s => s.label).join('、')} 失敗`);
+      if (partial.length) problems.push(`${partial.map(s => s.label).join('、')} 的資料不完整`);
+      note(problems.length
+        ? `完成，但${problems.join('；')}。原因寫在各站下方。`
+        : '全部完成，點下面的檔案下載。', problems.length ? 'warn' : 'good');
     } else if (d.state === 'stopped') {
       note('已停止。已經跑完的來源仍然可以下載。', '');
     } else {

@@ -274,9 +274,15 @@ def login():
     # 開瀏覽器、連 ISMS、填帳密，十幾秒跑不完。這段一定要在背景做：讓 HTTP
     # request 開著等，會撞上反向代理的逾時被切線，使用者看到的就是永遠轉不完
     # 的圈 —— 後端其實還在跑，只是答案回不去了。
-    threading.Thread(
-        target=_do_login, args=(sess, username, password), daemon=True
-    ).start()
+    try:
+        threading.Thread(
+            target=_do_login, args=(sess, username, password), daemon=True
+        ).start()
+    except Exception:
+        log.exception("無法開始登入（session %s）", sess.sid[:8])
+        drop_session()   # 沒有執行緒會去跑它，名額要還回去
+        flash("系統暫時無法開始新的工作，請稍後再試")
+        return redirect(url_for("index"))
     return redirect(url_for("wait"))
 
 
@@ -344,8 +350,13 @@ def captcha():
     # 檢查狀態與切換狀態是同一個動作：連點兩下「送出」只有第一下會真的送，
     # 不會有兩條執行緒同時操作同一顆瀏覽器。
     if sess.transition({State.NEED_CAPTCHA}, State.VERIFYING):
-        # 送出驗證碼＋登入要等虎航反應，一樣丟背景，理由跟 /login 相同
-        threading.Thread(target=_do_captcha, args=(sess, code), daemon=True).start()
+        try:
+            # 送出驗證碼＋登入要等虎航反應，一樣丟背景，理由跟 /login 相同
+            threading.Thread(target=_do_captcha, args=(sess, code), daemon=True).start()
+        except Exception as e:
+            # 執行緒沒開成的話要把狀態收尾，否則會永遠停在「驗證中」
+            log.exception("送出驗證碼時無法開始（session %s）", sess.sid[:8])
+            sess.fail(f"無法開始：{type(e).__name__}: {e}")
     return redirect(url_for("wait"))
 
 
@@ -558,10 +569,16 @@ def again():
 
     # 連點兩下「開始」只有第一下會真的開跑（理由同 /captcha）
     if sess.transition({State.DONE, State.ERROR}, State.RUNNING):
-        manager.new_run(sess, job_type)
-        sess.target_date = target_date
-        sess.date_from, sess.date_to = date_from, date_to
-        threading.Thread(target=_run_job, args=(sess,), daemon=True).start()
+        try:
+            manager.new_run(sess, job_type)
+            sess.target_date = target_date
+            sess.date_from, sess.date_to = date_from, date_to
+            threading.Thread(target=_run_job, args=(sess,), daemon=True).start()
+        except Exception as e:
+            # 狀態已經切成 RUNNING 了。這裡不收尾的話沒有任何執行緒會把它切回來，
+            # 進度頁會一直顯示「進行中」、也沒有結束鈕可按，名額就被卡住。
+            log.exception("開始再抓一份時出錯（session %s）", sess.sid[:8])
+            sess.fail(f"無法開始：{type(e).__name__}: {e}")
     return redirect(url_for("progress"))
 
 

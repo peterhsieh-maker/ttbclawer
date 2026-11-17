@@ -122,6 +122,11 @@ class Session:
 
     def snapshot(self) -> dict:
         """給前端輪詢用的狀態快照。刻意不含 driver、帳密之類的東西。"""
+        # 狀態一定要最先讀。背景執行緒是「檔案都備好了才把狀態切成 done」，所以
+        # 先讀到 done、再去數檔案，數到的一定是齊的；反過來先數檔案再讀狀態，
+        # 中間剛好跑完的話就會交出「done 但 0 個檔」—— 進度頁看到 done 就不再
+        # 輪詢，那個錯的畫面不會被更正。
+        state = self.state
         crawler = self.crawler
         # 跑的過程中要讀 crawler 身上那個一直在變的 result，才有即時進度；
         # self.result 要等 run() 回來才會填，只能當跑完後的備援。
@@ -132,7 +137,7 @@ class Session:
         has_zip = self.zip_path is not None and self.zip_path.exists()
         with self._lock:
             return {
-                "state": self.state.value,
+                "state": state.value,
                 "job_type": self.job_type,
                 "logs": list(self.logs),
                 "error": self.error,

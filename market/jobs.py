@@ -40,6 +40,7 @@ class SourceState:
     done: int = 0            # 跑完幾個
     rows: int = 0            # 目前累積幾筆商品
     error: str = ""
+    warning: str = ""        # 有檔案但資料不完整時的說明（見 Reporter.warn）
     filename: str = ""       # 完成後的 xlsx 檔名
 
     def snapshot(self) -> dict:
@@ -53,6 +54,7 @@ class SourceState:
             "done": self.done,
             "rows": self.rows,
             "error": self.error,
+            "warning": self.warning,
             "filename": self.filename,
         }
 
@@ -216,7 +218,12 @@ class MarketJobManager:
                 job.log(f"已打包 {len(names)} 個檔案：{job.zip_name}")
             job.state = "done"
             failed = len(job.keys) - len(ok)
-            job.log("完成。" + (f"（{failed} 個來源失敗）" if failed else ""))
+            partial = [SOURCES[k].label for k in ok if job.sources[k].warning]
+            job.log(
+                "完成。"
+                + (f"（{failed} 個來源失敗）" if failed else "")
+                + (f"（{'、'.join(partial)} 的資料不完整）" if partial else "")
+            )
 
     def _run_one(self, job: MarketJob, key: str) -> None:
         src = SOURCES[key]

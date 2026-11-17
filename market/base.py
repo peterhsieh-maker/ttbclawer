@@ -24,6 +24,10 @@ class SourceError(RuntimeError):
 # 處理的是連線來源。
 BLOCK_STATUSES = (401, 403, 406, 429)
 
+# 逐一問品牌的那兩站（長榮、星宇）連續被擋幾個就整站收手。單獨一個被擋多半是
+# 一時的限流，跳過那個品牌繼續；連續好幾個就是整個來源被擋了，再打只是白等。
+BLOCK_STREAK_LIMIT = 3
+
 
 class BlockedError(SourceError):
     """對方照來源把我們擋下來了（狀態碼在 BLOCK_STATUSES 裡）。
@@ -82,6 +86,16 @@ class Reporter:
 
     def log(self, message: str) -> None:
         self._log(message)
+
+    def warn(self, message: str) -> None:
+        """這一站的資料不完整（有分類或品牌沒抓到），但已經到手的照樣會交出去。
+
+        一定要讓使用者在畫面上看得到，不能只留在 log 裡：一個少了一半品牌的
+        檔案如果標著「完成」，拿去比價的人不會知道它是殘缺的。
+        """
+        current = getattr(self._state, "warning", "")
+        self._state.warning = f"{current}；{message}" if current else message
+        self._log(f"　　⚠ {message}")
 
     def set_total(self, n: int) -> None:
         self._state.total = n

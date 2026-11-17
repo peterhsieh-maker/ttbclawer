@@ -70,9 +70,12 @@ class App:
             "SECRET_KEY": "e2e-test-secret-key-not-for-production",
             "MAX_SESSIONS": "2",
             "EVICT_IDLE_SECONDS": "4",
+            "DOWNLOAD_TIMEOUT": "6",       # 「匯出沒有檔案下來」那個情境不必真的等兩分鐘
             "TUNNEL_METRICS_PORT": "20250",
-            "PYTHONUTF8": "1",
         }
+        # 正式環境沒有開 UTF-8 模式（pythonw 直接跑），測試也不要開，
+        # 不然「少寫一個 encoding=」這種錯在這裡會被蓋掉、到正式環境才爆。
+        self.env.pop("PYTHONUTF8", None)
         self.log_dir = workdir / "logs"
         self.proc = None
 
@@ -149,7 +152,7 @@ class User:
         raise TimeoutError(f"等不到 {wanted}，停在 {st.get('state')}：{st.get('error')} / {st.get('logs')}")
 
     def login(self, job="loading", day="2026-11-17", date_from="", date_to="",
-              user="tester", pw="secret") -> requests.Response:
+              user=fake_isms.USER, pw=fake_isms.PASSWORD) -> requests.Response:
         self.captcha_index = 0
         data = {"username": user, "password": pw, "job_type": job, "target_date": day,
                 "date_from": date_from, "date_to": date_to}
@@ -185,6 +188,19 @@ def fake_post(path: str) -> None:
     requests.post(f"{FAKE}{path}", timeout=5)
 
 
+def files_containing(root: Path, needle: str) -> list[str]:
+    """root 底下哪些檔案的內容裡有 needle（讀不了的檔略過）。"""
+    hits = []
+    for variant in (needle.encode("utf-8"), needle.encode("utf-16-le")):
+        for f in root.rglob("*"):
+            try:
+                if f.is_file() and variant in f.read_bytes():
+                    hits.append(str(f.relative_to(root)))
+            except OSError:
+                pass
+    return sorted(set(hits))
+
+
 def blocks(ws) -> list[str]:
     """工作表裡每張裝載表的編號（主資料列第 3 欄）。"""
     return [str(ws.cell(row=r, column=3).value) for r in range(2, ws.max_row + 1)
@@ -193,6 +209,53 @@ def blocks(ws) -> list[str]:
 
 
 # ---------- 各個情境 ----------
+
+
+def scenario_password_stays_off_disk(app: App) -> None:
+    section("密碼不落地")
+    # 這時那顆瀏覽器還開著、剛用這組密碼登入過：是最容易留下痕跡的時刻
+    run_dir = app.run_dir()
+    hits = files_containing(run_dir, fake_isms.PASSWORD)
+    check("瀏覽器的暫存資料夾（profile、chromedriver 的 log）裡找不到密碼", not hits, str(hits))
+    hits = files_containing(app.log_dir, fake_isms.PASSWORD)
+    check("網站自己的 log 裡找不到密碼", not hits, str(hits))
+    check("chromedriver 的 log 檔有在（確認掃到的是對的地方）",
+          bool(list(run_dir.glob("s-*/chromedriver.log"))))
+
+
+def scenario_leave_during_login(app: App) -> None:
+    section("瀏覽器還在開、登入頁還在載入時就離開")
+    fake_post("/__slow_login?seconds=4")
+    u = User()
+    u.login(day="2026-11-17")
+    time.sleep(1.5)                                   # 這時背景正卡在載入登入頁
+    check("狀態是登入中", u.status().get("state") == "logging_in", str(u.status().get("state")))
+    r = u.s.get(f"{APP}/", allow_redirects=False, timeout=10)
+    check("回首頁就是重新開始", r.status_code == 200)
+    run_dir = app.run_dir()
+    for _ in range(40):
+        if chrome_count(run_dir.name) == 0 and not list(run_dir.glob("s-*")):
+            break
+        time.sleep(0.5)
+    check("那顆開到一半的瀏覽器有被收掉", chrome_count(run_dir.name) == 0, str(chrome_count(run_dir.name)))
+    check("名額有還回去", requests.get(f"{APP}/healthz", timeout=5).json()["active_sessions"] == 0)
+    check("暫存資料夾沒有留下", not list(run_dir.glob("s-*")), str(list(run_dir.glob("s-*"))))
+    fake_post("/__reset")
+
+
+def scenario_export_timeout(u: User) -> None:
+    section("按了匯出但沒有檔案下來")
+    fake_post("/__no_export")
+    st = u.again(job="loading", day="2026-11-17")
+    check("正常結束而不是卡住，並講出是匯出失敗",
+          st["state"] == "done" and st["file_count"] == 0 and st["failed"] == ["匯出失敗"], str(st))
+    check("有留下出錯現場", st["captures"] >= 1, str(st["captures"]))
+    page = u.s.get(f"{APP}/debug", timeout=30).text
+    check("出錯現場頁顯示得出來（截圖、按鈕、表格筆數）",
+          "匯出沒產生檔案" in page and "data:image/png;base64," in page and "表格筆數" in page
+          and "查詢" in page and " 筆" in page)
+    check("登入還在，可以再抓一份", st["can_again"] is True)
+    fake_post("/__reset")
 
 
 def scenario_happy_path(u: User) -> None:
@@ -367,8 +430,8 @@ def scenario_capacity() -> tuple[User, User]:
     check("第二個人跑完", b.login_to_done(day="2026-11-14")["state"] == "done")
     a.status()             # 兩個人都還在看畫面
     b.status()
-    r = c.s.post(f"{APP}/login", data={"username": "tester", "password": "secret", "job_type": "loading",
-                                       "target_date": "2026-11-14"}, timeout=30)
+    r = c.s.post(f"{APP}/login", data={"username": fake_isms.USER, "password": fake_isms.PASSWORD,
+                                       "job_type": "loading", "target_date": "2026-11-14"}, timeout=30)
     check("名額滿、而且大家都剛用過：第三個人被擋下並說明原因", "上限 2" in r.text, r.text[-300:])
     time.sleep(5)          # 超過 EVICT_IDLE_SECONDS（測試環境 4 秒）
     b.status()             # b 還在看畫面，a 已經走了
@@ -439,6 +502,23 @@ def scenario_service(app: App) -> None:
         time.sleep(0.5)
     check("舊的那份留下的 Chrome 有收掉", chrome_count(token) == 0, str(chrome_count(token)))
 
+    # 現在這一份是照正式的方式起來的：service.py → pythonw、背景獨立執行、沒有
+    # console、沒有 UTF-8 模式。前面的情境都是 python.exe 直接跑，這裡補上這一塊。
+    p = User()
+    st = p.login_to_done(day="2026-11-17")
+    check("照正式方式啟動的伺服器上，登入到產出報表整條跑得完",
+          st["state"] == "done" and st["found"] == 7, f"{st.get('state')} {st.get('error')} {st.get('logs')}")
+    r = p.download()
+    check("檔案下載得到、內容是兩張工作表",
+          r.status_code == 200 and load_workbook(io.BytesIO(r.content)).sheetnames == ["TPE", "KHH"])
+    check("正式方式下密碼一樣不落地",
+          not files_containing(app.run_dir(), fake_isms.PASSWORD) and not files_containing(app.log_dir, fake_isms.PASSWORD))
+    selftest = requests.get(f"{APP}/selftest", timeout=120).json()
+    check("/selftest 每一步都走得完", selftest.get("ok") is True and len(selftest.get("steps", [])) >= 8, str(selftest))
+    p.s.post(f"{APP}/finish", allow_redirects=False, timeout=30)
+    log = (app.log_dir / "app.log").read_text(encoding="utf-8", errors="replace")
+    check("背景執行時有寫 log", "啟動，聽" in log and "session" in log)
+
     code, out = run_service(app, "start", "--no-tunnel")
     check("已經在跑時 start 不會再開一份", code == 0 and "已經在跑" in out
           and len(service.listening_pids(APP_PORT)) == 1, out)
@@ -478,8 +558,11 @@ def main() -> int:
         app.start()
         u = User()
         scenario_happy_path(u)
+        scenario_password_stays_off_disk(app)
         scenario_again(u)
+        scenario_export_timeout(u)
         scenario_expired(u)
+        scenario_leave_during_login(app)
         scenario_double_submit(app)
         scenario_wrong_password()
         scenario_capacity()

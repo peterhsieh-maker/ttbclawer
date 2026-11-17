@@ -338,10 +338,14 @@ class TigerCrawler:
         不會有反應。所以用「點一下→等幾秒→沒出現就再點」的重試，而不是點一次
         就死等 —— 後者會白白卡滿整個逾時。
 
-        第一下用一般的點擊（跟真人一樣走滑鼠事件）。沒反應的話，重試時改成直接
-        在頁面裡呼叫按鈕的 click()：headless Chrome 在畫面沒有重繪時會把剛導完頁
-        的滑鼠事件整個吞掉（頁面連 mousedown 都收不到，實測過），那種情況再點
-        幾次滑鼠都一樣，換一條路才過得去。兩種點法觸發的是同一個處理器。
+        頭兩下用一般的點擊（跟真人一樣走滑鼠事件），跟一直以來的行為相同。兩下
+        都沒反應（已經過了十秒）才開始穿插「直接在頁面裡呼叫按鈕的 click()」：
+        headless Chrome 在畫面沒有重繪時會把剛導完頁的滑鼠事件整個吞掉（頁面連
+        mousedown 都收不到，實測過），那種情況再點幾次滑鼠都一樣，換一條路才
+        過得去。兩種點法觸發的是同一個處理器。
+
+        不一開始就用 JS 點，是因為它不受遮罩阻擋：對話框若只是開得慢，第二下
+        一般點擊會被對話框的遮罩擋掉（無害），JS 點擊卻會讓處理器真的再跑一次。
         """
         deadline = time.time() + QUERY_TIMEOUT
         attempt = 0
@@ -350,7 +354,7 @@ class TigerCrawler:
                 return
             attempt += 1
             try:
-                if attempt % 2:
+                if attempt < 3 or attempt % 2 == 0:
                     self.driver.find_element(By.ID, search_btn_id).click()
                 else:
                     self.driver.execute_script(

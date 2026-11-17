@@ -104,8 +104,8 @@ def walk(w: Walker) -> None:
     d.find_element(By.CSS_SELECTOR, '.tab[data-job="loading"]').click()
 
     print("\n== 登入 → 等待頁 → 驗證碼頁")
-    d.find_element(By.ID, "username").send_keys("tester")
-    d.find_element(By.ID, "password").send_keys("secret")
+    d.find_element(By.ID, "username").send_keys(fake_isms.USER)
+    d.find_element(By.ID, "password").send_keys(fake_isms.PASSWORD)
     check("「記住帳號」預設不勾（要使用者自己選）", not d.find_element(By.ID, "remember").is_selected())
     d.find_element(By.ID, "remember").click()
     w.set_date("target_date", "2026-11-17")
@@ -173,7 +173,7 @@ def walk(w: Walker) -> None:
     w.wait(lambda x: x.find_elements(By.ID, "login-form"), what="回到首頁")
     check("結束後回到登入表單", w.visible("#login-form"))
     check("勾了「記住帳號」：帳號有帶回來、報表種類也記得",
-          d.find_element(By.ID, "username").get_attribute("value") == "tester" and w.visible("#pane-loading"))
+          d.find_element(By.ID, "username").get_attribute("value") == fake_isms.USER and w.visible("#pane-loading"))
     check("虎航流程全程 console 沒有錯誤", not w.console_errors(), str(w.console_errors()))
 
     print("\n== 密碼打錯")
@@ -218,9 +218,47 @@ def walk(w: Walker) -> None:
     # 上傳錯檔時伺服器回 400，瀏覽器會在 console 記一筆「資源載入失敗」，那是預期的
     d.get_log("browser")
 
-    print("\n== 同業比價與錯誤頁")
+    print("\n== 同業比價：全部一起跑（四個站換成假的爬蟲，不打別人家的網站）")
     d.get(APP + "/market")
     check("四個來源都列出來", len(d.find_elements(By.CSS_SELECTOR, ".src")) == 4)
+    d.find_element(By.ID, "run-all").click()
+    w.wait(lambda x: len([c for c in x.find_elements(By.CSS_SELECTOR, ".chip.running") if c.is_displayed()]) >= 2,
+           timeout=10, what="兩個以上的來源同時在跑")
+    check("各站是同時跑的，而且跑的時候按鈕鎖住",
+          not d.find_element(By.ID, "run-all").is_enabled() and w.visible("#stop-btn"))
+    w.wait(lambda x: "完成" in x.find_element(By.ID, "notice").text, timeout=30, what="同業比價跑完")
+
+    def chip(key: str) -> str:
+        return w.text(f'.src[data-key="{key}"] .chip')
+
+    def stat(key: str) -> str:
+        return w.text(f'.src[data-key="{key}"] .src-stat')
+
+    check("正常的站標「完成」", chip("skm") == "完成" and chip("starlux") == "完成", f"{chip('skm')} {chip('starlux')}")
+    check("資料不完整的站標「完成（不完整）」並寫出原因",
+          chip("everrich") == "完成（不完整）" and "有品牌被對方擋下" in stat("everrich"), f"{chip('everrich')} {stat('everrich')}")
+    check("沒抓到東西的站標「失敗」", chip("eva") == "失敗" and "沒有抓到任何商品" in stat("eva"), f"{chip('eva')} {stat('eva')}")
+    notice = w.text("#notice")
+    check("總結講清楚哪個失敗、哪個不完整", "長榮 失敗" in notice and "昇恆昌 的資料不完整" in notice, notice)
+    links = d.find_elements(By.CSS_SELECTOR, "#downloads a")
+    check("列出打包檔＋三個站的檔案（失敗的那站沒有檔）", len(links) == 4, str([a.text for a in links]))
+    check("跑完按鈕解鎖、停止鈕收起", d.find_element(By.ID, "run-all").is_enabled() and not w.visible("#stop-btn"))
+    target = next(a for a in links if a.text.startswith("昇恆昌_"))
+    name = target.text.split(".xlsx")[0] + ".xlsx"
+    target.click()
+    check("點檔名就下載得到", w.downloaded(name), name)
+    w.shot("market_done")
+
+    d.refresh()
+    w.wait(lambda x: "完成" in x.find_element(By.ID, "notice").text, timeout=15, what="重新整理後接回結果")
+    check("重新整理後結果還在", len(d.find_elements(By.CSS_SELECTOR, "#downloads a")) == 4)
+
+    d.find_element(By.CSS_SELECTOR, '.src[data-key="starlux"] button.run').click()
+    w.wait(lambda x: "全部完成" in x.find_element(By.ID, "notice").text, timeout=30, what="單跑一站")
+    check("只跑一站：只有一個檔、不打包，別站的舊狀態清掉",
+          len(d.find_elements(By.CSS_SELECTOR, "#downloads a")) == 1 and not w.visible('.src[data-key="eva"] .chip'))
+
+    print("\n== 分析 Prompt 與錯誤頁")
     d.find_element(By.CSS_SELECTOR, "#prompt-box summary").click()
     check("分析 Prompt 展得開", w.visible("#prompt-text"))
     w.shot("market")
@@ -231,9 +269,42 @@ def walk(w: Walker) -> None:
           not [m for m in w.console_errors() if "404" not in m], str(w.console_errors()))
 
 
+def use_fake_market_sources() -> None:
+    """把四個站的爬蟲換成假的：各跑一秒左右，一個正常、一個資料不完整、一個抓不到東西。
+
+    這支測的是頁面（輪詢、進度條、狀態標籤、下載連結），不是爬蟲本身，
+    沒有理由為了測畫面去打別人家的網站。
+    """
+    import dataclasses
+
+    import market
+
+    def crawl(rows: int, warn: str = ""):
+        def run(rep):
+            rep.set_total(4)
+            for _ in range(4):
+                time.sleep(0.3)
+                rep.step(rows // 4)
+            if warn:
+                rep.warn(warn)
+            return [{"name": f"商品{i}", "price": "100", "product_name": f"商品{i}", "price_twd": "100"}
+                    for i in range(rows)]
+        return run
+
+    fakes = {
+        "skm": crawl(8),
+        "everrich": crawl(4, warn="有品牌被對方擋下（HTTP 429）沒抓到，資料不完整"),
+        "eva": crawl(0),
+        "starlux": crawl(4),
+    }
+    for key, fn in fakes.items():
+        market.SOURCES[key] = dataclasses.replace(market.SOURCES[key], crawl=fn)
+
+
 def main() -> int:
     shots = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp(prefix="ttb_ui_shots_"))
     shots.mkdir(parents=True, exist_ok=True)
+    use_fake_market_sources()
     fake = fake_isms.serve_in_thread(FAKE_PORT)
     server = make_server("127.0.0.1", APP_PORT, app_module.app, threaded=True)
     import threading
