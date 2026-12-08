@@ -21,6 +21,7 @@ Kendo UI（ASP.NET MVC）的 ISMS-銷售管理系統，網址、登入方式、�
 
 import os
 import time
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -479,17 +480,18 @@ class TigerCrawler:
 class LoadingCrawler(TigerCrawler):
     """裝載表狀態查詢。
 
-    關鍵事實（實測得到）：網站的「匯出」會忽略「裝載站別」篩選，一次就把當天
-    兩站（TPE＋KHH）的資料全部匯出在同一張工作表裡；日期、POS是否下載、狀態
-    這三個篩選則有生效。而匯出的檔案本身「沒有站別欄位」。
+    匯出的檔案本身「沒有站別欄位」，而使用者要分站別的兩張工作表。
 
-    使用者要分站別的兩張工作表，所以流程是：
-      1. 查 KHH，讀回它所有「裝載表編號」；再查 TPE，讀回它的。（兩站無重疊）
-      2. 匯出一次（內容是兩站合集的巢狀表：每張裝載表一列主資料＋底下車櫃明細）。
-      3. 照每張裝載表的「裝載表編號」屬於哪一站，把巢狀表切成 TPE、KHH 兩張工作表。
-    已驗證：匯出的裝載表編號集合＝TPE∪KHH，可完美切分、不多不少。
+    2026-11-02 實測時，網站的「匯出」會忽略「裝載站別」、一次把兩站都給出來，
+    所以當時只匯出一次再照裝載表編號切。2026-11-18 前後這個行為變了：匯出開始
+    只給畫面上那一站 —— 程式停在 TPE 按匯出，KHH 分頁就整整三個星期都是空的
+    （那幾天高雄照樣有班，銷售報表裡看得到）。
 
-    先查 KHH 再查 TPE 是為了省一輪查詢，理由見 QUERY_ORDER。
+    所以現在不再假設匯出含不含另一站，兩種都要對：
+      1. 查 KHH，記下它的裝載表編號；有資料就當場匯出。
+      2. 查 TPE，同上。若前一個匯出檔已經含有這一站的全部（＝匯出不看站別），
+         就沿用那個檔，不再匯出第二次。
+      3. 每一站的分頁取自含有它的那個檔，再把屬於另一站的裝載表刪掉。
     """
 
     # 匯出檔的欄位位置（第 0 欄＝航班起飛日期，第 2 欄＝裝載表編號）
@@ -533,15 +535,15 @@ class LoadingCrawler(TigerCrawler):
 
     def run(self, target_date: str, should_stop: Callable[[], bool] = lambda: False) -> RunResult:
         """抓 target_date（YYYY-MM-DD）當天 TPE＋KHH 的裝載表，輸出兩張工作表的 xlsx。"""
-        # 四個步驟：查兩站、匯出、切分。進度頁的進度條照這個走。
-        result = RunResult(target_date=target_date, total=len(QUERY_ORDER) + 2)
+        # 三個步驟：KHH（查詢＋匯出）、TPE（查詢＋匯出）、整理成兩張工作表
+        result = RunResult(target_date=target_date, total=len(QUERY_ORDER) + 1)
         self.result = result
         self.log(f"航班起飛日期：{target_date}")
+        datec = _date_compact(target_date)
 
-        # 先各查一次，記下每站的裝載表編號
         station_ids: dict[str, set[str]] = {}
-        # 畫面上的 grid 現在是哪一站的查詢結果；查詢失敗時狀態不明，記成 None
-        on_screen: Optional[str] = None
+        exports: dict[str, Path] = {}          # 站別 → 含有該站資料的匯出檔
+        export_ids: dict[Path, set[str]] = {}  # 匯出檔 → 裡面有哪些裝載表編號
         for station in QUERY_ORDER:
             if should_stop():
                 return result
@@ -554,117 +556,180 @@ class LoadingCrawler(TigerCrawler):
                 self.log(f"　✗ {station} 查詢出錯：{type(e).__name__}: {e}")
                 self.capture(f"{station} 查詢出錯")
                 result.failed.append(station)
-                on_screen = None
                 result.finish_step()
                 continue
             station_ids[station] = ids
-            on_screen = station
             self.log(f"　{station}：當天 {max(total, 0)} 張")
+            if not ids:
+                result.finish_step()
+                continue
+
+            # 前面匯出的檔若已經含有這一站的全部（網站匯出不看站別時就會這樣），
+            # 直接沿用，不必再匯出一次。
+            reuse = next((p for p, got in export_ids.items() if ids <= got), None)
+            if reuse is not None:
+                exports[station] = reuse
+                result.finish_step()
+                continue
+
+            # 畫面現在就是這一站、而且有資料，正是可以按匯出的時候
+            result.begin(f"匯出 {station} ...")
+            path = self._export("ExportButton")
+            if path is None:
+                self.log(f"　✗ {station} 按了匯出但等 {DOWNLOAD_TIMEOUT} 秒沒有檔案")
+                self.capture(f"{station} 匯出沒產生檔案")
+                result.failed.append(f"{station} 匯出失敗")
+                result.finish_step()
+                continue
+            # 兩站匯出的檔名相同，先改名免得互相蓋掉
+            raw = self.download_dir / f"_raw_{station}.xlsx"
+            try:
+                if raw.exists():
+                    raw.unlink()
+                path = path.rename(raw)
+            except OSError:
+                pass
+            exports[station] = path
+            export_ids[path] = self._export_ids(path, datec)
             result.finish_step()
 
-        trigger = next((s for s in STATIONS if station_ids.get(s)), None)
-        if trigger is None:
-            self.log("當日兩站都查無資料")
+        if not exports:
+            if not result.failed:
+                self.log("當日兩站都查無資料")
             result.begin("")
             return result
         if should_stop():
             return result
 
-        # 匯出要在「grid 有資料」時按才會動。最後查的那一站有資料的話，畫面現在
-        # 就是這個狀態，直接匯出；否則（那一站當天沒班、或查詢出錯）重查一次
-        # 有資料的站。
-        result.begin("匯出中（一次含兩站全部）...")
-        if on_screen is None or not station_ids.get(on_screen):
-            self._query(trigger, target_date)
-        self.log("　兩站都查完，開始匯出（匯出含兩站全部）...")
-        path = self._export("ExportButton")
-        if path is None:
-            self.log(f"　✗ 按了匯出但等 {DOWNLOAD_TIMEOUT} 秒沒有檔案")
-            self.capture("匯出沒產生檔案")
-            result.failed.append("匯出失敗")
-            return result
-        result.finish_step()
-
-        result.begin("把匯出檔切成 TPE／KHH 兩張工作表 ...")
-        out_path = self.download_dir / f"裝載表_{_date_compact(target_date)}.xlsx"
-        counts, unknown, total_sheets = self._split_by_station(
-            path, out_path, target_date, station_ids
-        )
-        # 切分完就把原始匯出檔刪掉，/files 只留切好的那一個
-        try:
-            if path != out_path:
-                path.unlink()
-        except OSError:
-            pass
+        result.begin("整理成 TPE／KHH 兩張工作表 ...")
+        out_path = self.download_dir / f"裝載表_{datec}.xlsx"
+        counts, unknown = self._build_workbook(exports, out_path, target_date, station_ids)
+        # 整理完就把原始匯出檔刪掉，/files 只留做好的那一個
+        for path in set(exports.values()):
+            try:
+                if path != out_path:
+                    path.unlink()
+            except OSError:
+                pass
 
         for station in STATIONS:
             self.log(f"　{station} 分頁：{counts.get(station, 0)} 張")
         if unknown:
-            self.log(f"　⚠ 有 {len(unknown)} 張判不出站別，已放進 TPE 分頁：{'、'.join(unknown)}")
-        result.found = total_sheets
+            self.log(f"　⚠ 有 {len(unknown)} 張判不出站別，留在匯出它的那一站：{'、'.join(unknown)}")
+        result.found = sum(counts.values())
         result.downloaded = 1
         result.finish_step()
         result.begin("")
         self.log(f"完成，已產出 {out_path.name}（TPE／KHH 兩張工作表）")
         return result
 
-    def _split_by_station(
-        self, export_path: Path, out_path: Path, target_date: str,
-        station_ids: dict[str, set[str]],
-    ) -> tuple[dict[str, int], list[str], int]:
-        """把網站匯出的巢狀表按裝載表編號切成 TPE／KHH 兩張工作表，並保留原本格式。
+    # ---------- 匯出檔的整理 ----------
+
+    def _blocks(self, ws, datec: str) -> list[tuple[int, int, str]]:
+        """工作表裡每張裝載表的 (起列, 迄列, 裝載表編號)。
 
         巢狀結構：第 1 列是欄位標題；之後每張裝載表 ＝ 一列主資料（第 0 欄是 8 碼
         日期）＋ 底下若干列車櫃明細（第 0 欄是車櫃號碼之類、不是日期）。
-
-        做法是「複製整張工作表、再刪掉不屬於該站的列」，而不是把值重搬一遍 ——
-        這樣字體、顏色、欄寬、標題樣式這些格式才會跟著原本的匯出檔一起保留。
-
-        回傳 (各站張數, 判不出站別的編號清單, 總張數)。
         """
-        datec = _date_compact(target_date)
-        tpe_ids = station_ids.get("TPE", set())
-        khh_ids = station_ids.get("KHH", set())
-
-        wb = load_workbook(export_path)  # 不開 read_only，才讀得到樣式
-        ws = wb.worksheets[0]
         max_row = ws.max_row
-
-        # 找出每張裝載表的範圍（主資料列到下一張主資料列前一列）＋它的裝載表編號
         main_rows = [
             r for r in range(1, max_row + 1)
             if str(ws.cell(row=r, column=self._COL_DATE + 1).value) == datec
         ]
-        blocks: list[tuple[int, int, str]] = []  # (起列, 迄列, 裝載表編號)
+        blocks = []
         for i, start in enumerate(main_rows):
             end = main_rows[i + 1] - 1 if i + 1 < len(main_rows) else max_row
             dfr = ws.cell(row=start, column=self._COL_DFR + 1).value
             blocks.append((start, end, str(dfr) if dfr is not None else ""))
+        return blocks
 
-        counts = {"TPE": 0, "KHH": 0}
+    def _export_ids(self, path: Path, datec: str) -> set[str]:
+        try:
+            ws = load_workbook(path).worksheets[0]
+            return {dfr for _, _, dfr in self._blocks(ws, datec)}
+        except Exception:
+            return set()
+
+    def _build_workbook(
+        self, exports: dict[str, Path], out_path: Path, target_date: str,
+        station_ids: dict[str, set[str]],
+    ) -> tuple[dict[str, int], list[str]]:
+        """把各站的匯出檔做成一個檔、TPE／KHH 兩張工作表，並保留原本格式。
+
+        每一站的分頁來自「含有它的那個匯出檔」，再把屬於另一站的裝載表刪掉。
+        所以不管網站的匯出看不看站別都對：看站別時每個檔本來就只有自己那一站，
+        沒東西可刪；不看站別時兩站共用同一個檔，各自刪掉對方的。
+
+        做法是「留著整張工作表、刪掉不要的列」，不是把值重搬一遍 —— 字體、
+        顏色、欄寬、標題樣式這些格式才會跟著原本的匯出檔一起保留。
+
+        回傳 (各站張數, 判不出站別的編號清單)。
+        """
+        datec = _date_compact(target_date)
+        counts = {s: 0 for s in STATIONS}
         unknown: list[str] = []
-        for _, _, dfr in blocks:
-            if dfr in tpe_ids:
-                counts["TPE"] += 1
-            elif dfr in khh_ids:
-                counts["KHH"] += 1
-            else:
-                unknown.append(dfr)  # 判不出站別的，連同資料留在 TPE 分頁
+        known = {s: station_ids.get(s, set()) for s in STATIONS}
 
-        # 原表當 TPE 分頁，複製一份當 KHH 分頁（copy_worksheet 連樣式、欄寬一起複製）
-        ws.title = "TPE"
-        khh_ws = wb.copy_worksheet(ws)
-        khh_ws.title = "KHH"
+        # 沒有自己匯出檔的站（當天沒班）借另一站的檔來做一張只有標題的分頁
+        fallback = next(iter(exports.values()))
+        source = {s: exports.get(s, fallback) for s in STATIONS}
 
-        # TPE 分頁：刪掉屬於 KHH 的區塊（TPE＋判不出站別的留著）
-        del_from_tpe = [(s, e) for (s, e, dfr) in blocks if dfr in khh_ids]
-        # KHH 分頁：刪掉不屬於 KHH 的區塊（只留 KHH）
-        del_from_khh = [(s, e) for (s, e, dfr) in blocks if dfr not in khh_ids]
-        # 由下往上刪，列號才不會因為刪除而位移
-        for s, e in sorted(del_from_tpe, reverse=True):
-            ws.delete_rows(s, e - s + 1)
-        for s, e in sorted(del_from_khh, reverse=True):
-            khh_ws.delete_rows(s, e - s + 1)
+        def prune(ws, station: str, keep_unknown: bool) -> None:
+            """只留這一站的裝載表。keep_unknown：判不出站別的要不要也留著。"""
+            others = set().union(*(known[o] for o in STATIONS if o != station))
+            doomed = []
+            for start, end, dfr in self._blocks(ws, datec):
+                if dfr in known[station]:
+                    counts[station] += 1
+                elif keep_unknown and dfr not in others:
+                    counts[station] += 1
+                    if dfr not in unknown:
+                        unknown.append(dfr)
+                else:
+                    doomed.append((start, end))
+            # 由下往上刪，列號才不會因為刪除而位移
+            for start, end in sorted(doomed, reverse=True):
+                ws.delete_rows(start, end - start + 1)
+
+        first, second = STATIONS
+        wb = load_workbook(source[first])  # 不開 read_only，才讀得到樣式
+        ws_first = wb.worksheets[0]
+        ws_first.title = first
+        if source[second] == source[first]:
+            # 同一個檔：整張複製一份（連樣式、欄寬），兩張各刪各的
+            ws_second = wb.copy_worksheet(ws_first)
+        else:
+            ws_second = wb.create_sheet()
+            _copy_sheet(load_workbook(source[second]).worksheets[0], ws_second)
+        ws_second.title = second
+        # 判不出站別的裝載表留在「匯出它的那個檔」所屬的分頁。兩站共用同一個檔時
+        # 只留在第一張（TPE），不要兩邊各出現一次；借別站的檔做空分頁時不留。
+        shared = source[second] == source[first]
+        prune(ws_first, first, keep_unknown=first in exports or shared)
+        prune(ws_second, second, keep_unknown=second in exports and not shared)
 
         wb.save(out_path)
-        return counts, unknown, len(blocks)
+        return counts, unknown
+
+
+def _copy_sheet(src, dst) -> None:
+    """把另一個活頁簿裡的工作表搬過來，連樣式、欄寬、列高一起。
+
+    openpyxl 的 copy_worksheet 只能在同一個活頁簿裡複製，跨檔要自己搬。
+    """
+    for (row, col), cell in src._cells.items():
+        new = dst.cell(row=row, column=col, value=cell.value)
+        if cell.has_style:
+            new.font = copy(cell.font)
+            new.fill = copy(cell.fill)
+            new.border = copy(cell.border)
+            new.alignment = copy(cell.alignment)
+            new.protection = copy(cell.protection)
+            new.number_format = cell.number_format
+    for key, dim in src.column_dimensions.items():
+        dst.column_dimensions[key].width = dim.width
+        dst.column_dimensions[key].hidden = dim.hidden
+    for key, dim in src.row_dimensions.items():
+        if dim.height is not None:
+            dst.row_dimensions[key].height = dim.height
+

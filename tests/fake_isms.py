@@ -167,7 +167,7 @@ setTimeout(function () {
   });
   document.getElementById('ExportButton').addEventListener('click', function () {
     if (!rows.length) return;   // 跟真站一樣：grid 沒資料時匯出鈕沒有反應
-    window.location = '__BASE__/SMSW0501/Export?date=' + last.date;
+    window.location = '__BASE__/SMSW0501/Export?date=' + last.date + '&station=' + last.station;
   });
 }, 400);
 </script>
@@ -218,10 +218,14 @@ def _page(template: str, **extra) -> str:
     return html
 
 
-def loading_workbook(day: str) -> bytes:
-    """巢狀匯出：每張裝載表一列主資料＋小標題列＋車櫃明細。兩站混在一起、沒有站別欄。"""
+def loading_workbook(day: str, station: str | None = None) -> bytes:
+    """巢狀匯出：每張裝載表一列主資料＋小標題列＋車櫃明細，沒有站別欄。
+
+    station 給了就只含那一站（真站 2026-11-18 之後的行為）；None 是兩站混在
+    一起（之前的行為）。
+    """
     ids = loading_ids(day)
-    station_of = {i: st for st, lst in ids.items() for i in lst}
+    station_of = {i: st for st, lst in ids.items() for i in lst if station in (None, st)}
     wb = Workbook()
     ws = wb.active
     ws.title = "Sheet1"
@@ -269,7 +273,8 @@ def create_app() -> Flask:
     lock = threading.Lock()
     # 測試程式用來確認「到底打了幾次」的計數器，以及模擬登入過期的開關
     stats = {"login_posts": 0, "loading_queries": [], "sales_queries": 0, "exports": 0}
-    state = {"expired": False, "login_delay": 0.0, "no_export": False}
+    # export_all：匯出不看站別、一次給兩站（真站 2026-11-18 以前的行為）
+    state = {"expired": False, "login_delay": 0.0, "no_export": False, "export_all": False}
 
     def authed() -> bool:
         return request.cookies.get("fake_isms_auth") == "1" and not state["expired"]
@@ -342,7 +347,8 @@ def create_app() -> Flask:
             stats["exports"] += 1
         if state["no_export"]:
             return "", 204       # 按了匯出但什麼都沒下載下來
-        return xlsx(loading_workbook(request.args.get("date", "")), "裝載表狀態查詢.xlsx")
+        station = None if state["export_all"] else request.args.get("station")
+        return xlsx(loading_workbook(request.args.get("date", ""), station), "裝載表狀態查詢.xlsx")
 
     @app.route(BASE + "/SMSW0409/Export")
     def export_sales():
@@ -364,7 +370,12 @@ def create_app() -> Flask:
     def reset_stats():
         with lock:
             stats.update(login_posts=0, loading_queries=[], sales_queries=0, exports=0)
-        state.update(expired=False, login_delay=0.0, no_export=False)
+        state.update(expired=False, login_delay=0.0, no_export=False, export_all=False)
+        return jsonify({"ok": True})
+
+    @app.route("/__export_all", methods=["POST"])
+    def export_all():
+        state["export_all"] = True   # 之後匯出不看站別
         return jsonify({"ok": True})
 
     @app.route("/__no_export", methods=["POST"])

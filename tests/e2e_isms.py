@@ -248,7 +248,7 @@ def scenario_export_timeout(u: User) -> None:
     fake_post("/__no_export")
     st = u.again(job="loading", day="2026-11-17")
     check("正常結束而不是卡住，並講出是匯出失敗",
-          st["state"] == "done" and st["file_count"] == 0 and st["failed"] == ["匯出失敗"], str(st))
+          st["state"] == "done" and st["file_count"] == 0 and st["failed"] == ["KHH 匯出失敗", "TPE 匯出失敗"], str(st))
     check("有留下出錯現場", st["captures"] >= 1, str(st["captures"]))
     page = u.s.get(f"{APP}/debug", timeout=30).text
     check("出錯現場頁顯示得出來（截圖、按鈕、表格筆數）",
@@ -280,7 +280,7 @@ def scenario_happy_path(u: User) -> None:
     u.send_captcha(u.code())
     st = u.wait_state({"done", "error"})
     check("登入成功並跑完", st["state"] == "done", str(st.get("error")) + str(st.get("logs")))
-    check("進度有走完", st["total"] == 4 and st["done"] == 4, f"{st['done']}/{st['total']}")
+    check("進度有走完", st["total"] == 3 and st["done"] == 3, f"{st['done']}/{st['total']}")
     check("找到 7 張裝載表", st["found"] == 7, str(st["found"]))
     check("可以再抓一份", st["can_again"] is True)
 
@@ -290,7 +290,7 @@ def scenario_happy_path(u: User) -> None:
     q = stats["loading_queries"][-1]
     check("查詢條件：POS=已下載未上傳、狀態=有效、日期正確",
           (q["pos"], q["status"], q["date"]) == ("1", "0", "2026-11-17"), str(q))
-    check("只匯出一次", stats["exports"] == 1, str(stats["exports"]))
+    check("匯出只給畫面上那一站時：兩站各匯出一次", stats["exports"] == 2, str(stats["exports"]))
 
     r = u.download()
     check("下載到 xlsx", r.status_code == 200 and "attachment" in r.headers.get("Content-Disposition", ""),
@@ -325,10 +325,23 @@ def scenario_again(u: User) -> None:
     fake_post("/__reset")
     st = u.again(job="loading", day="2026-11-13")
     stations = [q["station"] for q in fake_stats()["loading_queries"]]
-    check("TPE 沒班時會重查有資料的 KHH 再匯出", stations == ["KHH", "TPE", "KHH"], str(stations))
+    check("TPE 沒班：KHH 查完當場匯出，不必回頭重查",
+          stations == ["KHH", "TPE"] and fake_stats()["exports"] == 1, str(stations))
     wb = load_workbook(io.BytesIO(u.download().content))
     check("KHH 2 張、TPE 分頁只剩標題",
           len(blocks(wb["KHH"])) == 2 and wb["TPE"].max_row == 1, f"{blocks(wb['KHH'])} {wb['TPE'].max_row}")
+
+    # 網站匯出不看站別、一次給兩站（2026-11-18 以前的行為）：結果要一模一樣
+    fake_post("/__reset")
+    fake_post("/__export_all")
+    st = u.again(job="loading", day="2026-11-17")
+    wb = load_workbook(io.BytesIO(u.download().content))
+    ids = fake_isms.loading_ids("2026-11-17")
+    check("匯出一次就含兩站時：沿用同一個檔、不匯出第二次", fake_stats()["exports"] == 1, str(fake_stats()["exports"]))
+    check("而且兩張分頁照樣分得對",
+          sorted(blocks(wb["TPE"])) == sorted(ids["TPE"]) and sorted(blocks(wb["KHH"])) == sorted(ids["KHH"])
+          and st["found"] == 7, f"{blocks(wb['TPE'])} {blocks(wb['KHH'])}")
+    fake_post("/__reset")
 
     st = u.again(job="loading", day="2026-11-01")
     check("兩站都沒資料：正常結束、沒有檔案", st["state"] == "done" and st["file_count"] == 0, str(st))
@@ -378,7 +391,7 @@ def scenario_double_submit(app: App) -> None:
     stats = fake_stats()
     check("跑完", st["state"] == "done", str(st.get("error")))
     check("只登入一次", stats["login_posts"] == 1, str(stats["login_posts"]))
-    check("報表只跑一次", len(stats["loading_queries"]) == 2 and stats["exports"] == 1,
+    check("報表只跑一次", len(stats["loading_queries"]) == 2 and stats["exports"] == 2,
           f"{len(stats['loading_queries'])} 次查詢、{stats['exports']} 次匯出")
 
     fake_post("/__reset")
