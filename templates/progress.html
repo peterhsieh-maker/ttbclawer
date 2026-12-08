@@ -33,7 +33,7 @@
   </form>
 
   <form id="finish-form" action="{{ url_for('finish') }}" method="post" hidden>
-    <button type="submit" class="ghost">結束並回首頁</button>
+    <button type="submit" class="ghost">回首頁重新登入</button>
   </form>
 </div>
 
@@ -147,7 +147,9 @@
     stopPolling();
     // 瀏覽器還留著、而且還是登入狀態，才有「再抓一份」可言
     againForm.hidden = !data.can_again;
-    finishForm.hidden = false;
+    // 使用者要求拿掉「結束並回首頁」：登入還在時只留「再抓一份」，閒置會自動登出。
+    // 只有登入已經失效（密碼錯、登入過期）沒路可走時，才給一顆回首頁的鈕。
+    finishForm.hidden = !!data.can_again;
 
     if (data.state === 'done') {
       headingEl.textContent = '完成';

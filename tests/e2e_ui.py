@@ -130,7 +130,7 @@ def walk(w: Walker) -> None:
     check("進度條走到 100%", w.text("#progress-pct") == "100%", w.text("#progress-pct"))
     check("log 有內容", "TPE：當天 5 張" in w.text("#log"), w.text("#log"))
     check("下載鈕變成「重新下載」", w.text("#download-btn") == "重新下載", w.text("#download-btn"))
-    check("有「再抓一份」與「結束並回首頁」", w.visible("#again-form button") and w.visible("#finish-form button"))
+    check("有「再抓一份」，沒有「結束並回首頁」", w.visible("#again-form button") and not w.visible("#finish-form"))
     check("只有一個檔，不顯示「逐一下載」", not w.visible("#files-form"))
     w.shot("progress_done")
 
@@ -169,7 +169,9 @@ def walk(w: Walker) -> None:
     w.shot("progress_nodata")
 
     print("\n== 結束")
-    d.find_element(By.CSS_SELECTOR, "#finish-form button").click()
+    # 畫面上沒有「結束」鈕（使用者要求拿掉），平常靠閒置逾時登出；測試裡直接叫後端結束
+    d.execute_script("return fetch('/finish', {method: 'POST'}).then(function () { return true; });")
+    d.get(APP + "/")
     w.wait(lambda x: x.find_elements(By.ID, "login-form"), what="回到首頁")
     check("結束後回到登入表單", w.visible("#login-form"))
     check("勾了「記住帳號」：帳號有帶回來、報表種類也記得",

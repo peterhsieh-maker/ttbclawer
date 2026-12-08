@@ -41,10 +41,7 @@
     <button type="submit" id="submit-btn">開始</button>
   </form>
 
-  <form action="{{ url_for('finish') }}" method="post">
-    <button type="submit" class="ghost">結束並回首頁</button>
-  </form>
-  <p class="hint center">「結束」會登出虎航並關掉背景的瀏覽器；不按的話 15 分鐘沒動靜也會自動結束。</p>
+  <p class="hint center">不用特別登出：15 分鐘沒有動靜，系統會自動登出虎航並關掉背景的瀏覽器。</p>
 </div>
 
 <style>
