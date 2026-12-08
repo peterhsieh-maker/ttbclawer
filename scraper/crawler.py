@@ -56,8 +56,10 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
 # 出錯時最多留幾張現場（截圖＋頁面資訊）給 /debug 看。一張約 100–200KB，存記憶體。
 MAX_CAPTURES = int(os.environ.get("MAX_CAPTURES", "6"))
 
-# 裝載表查詢的固定條件（照使用者需求）：POS是否下載＝已下載未上傳、狀態＝有效
-POS_STATUS_VALUE = "1"   # 0=未下載 1=已下載未上傳 2=已上傳
+# 裝載表查詢的固定條件（照使用者需求）：狀態＝有效。
+# 「POS是否下載」2026-12-08 起不再指定（使用者要求「都不用選」）：原本固定選
+# 「已下載未上傳」，會把未下載、已上傳的裝載表都排除掉。現在完全不去動那個
+# 下拉，用的是網站打開查詢對話框時的預設值；實際用到的值會寫進進度紀錄。
 DFC_STATUS_VALUE = "0"   # 0=有效 9=無效
 STATIONS = ("TPE", "KHH")
 # 實際查詢的順序：TPE 放最後。匯出鈕要在「grid 有資料」時按才有反應，而 TPE
@@ -511,12 +513,25 @@ class LoadingCrawler(TigerCrawler):
         self.driver.execute_script(
             """
             jQuery('#ddlLOAD_STATION').data('kendoDropDownList').value(arguments[0]);
-            jQuery('#ddlPOS_STATUS').data('kendoDropDownList').value(arguments[1]);
-            jQuery('#ddlDFC_STATUS').data('kendoDropDownList').value(arguments[2]);
-            jQuery('#dpkDF_DATE').data('kendoDatePicker').value(new Date(arguments[3],arguments[4]-1,arguments[5]));
+            jQuery('#ddlDFC_STATUS').data('kendoDropDownList').value(arguments[1]);
+            jQuery('#dpkDF_DATE').data('kendoDatePicker').value(new Date(arguments[2],arguments[3]-1,arguments[4]));
             """,
-            station, POS_STATUS_VALUE, DFC_STATUS_VALUE, y, m, d,
+            station, DFC_STATUS_VALUE, y, m, d,
         )
+        # 「POS是否下載」不指定。把網站自己的預設值讀回來記著，進度紀錄裡看得到
+        # 這次查詢實際是用什麼條件（預設若不是「全部」，從這裡就看得出來）。
+        try:
+            pos = self.driver.execute_script(
+                "var w=jQuery('#ddlPOS_STATUS').data('kendoDropDownList');"
+                "if(!w) return null;"
+                "var v=w.value(), t=(typeof w.text==='function') ? w.text() : '';"
+                "return [v==null ? '' : String(v), t==null ? '' : String(t)];"
+            )
+        except Exception:
+            pos = None
+        if pos is not None:
+            value, text = pos
+            self.pos_filter = text or (f"值 {value}" if value else "未指定（全部）")
         self._confirm_dialog()
         info = self.driver.execute_script(
             "var gs=document.querySelectorAll('.k-grid');"
@@ -559,6 +574,8 @@ class LoadingCrawler(TigerCrawler):
                 result.finish_step()
                 continue
             station_ids[station] = ids
+            if not station_ids.keys() - {station}:
+                self.log(f"　查詢條件：狀態＝有效，POS是否下載＝{getattr(self, 'pos_filter', '未指定')}")
             self.log(f"　{station}：當天 {max(total, 0)} 張")
             if not ids:
                 result.finish_step()

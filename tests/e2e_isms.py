@@ -288,8 +288,9 @@ def scenario_happy_path(u: User) -> None:
     stations = [q["station"] for q in stats["loading_queries"]]
     check("只查兩輪：KHH 然後 TPE（少了原本為匯出多查的那一輪）", stations == ["KHH", "TPE"], str(stations))
     q = stats["loading_queries"][-1]
-    check("查詢條件：POS=已下載未上傳、狀態=有效、日期正確",
-          (q["pos"], q["status"], q["date"]) == ("1", "0", "2026-11-17"), str(q))
+    check("查詢條件：POS是否下載不指定（維持網站預設）、狀態=有效、日期正確",
+          (q["pos"], q["status"], q["date"]) == ("null", "0", "2026-11-17"), str(q))
+    check("進度紀錄有寫出實際用的查詢條件", any("POS是否下載＝" in line for line in st["logs"]), str(st["logs"]))
     check("匯出只給畫面上那一站時：兩站各匯出一次", stats["exports"] == 2, str(stats["exports"]))
 
     r = u.download()
